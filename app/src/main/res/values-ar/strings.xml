@@ -165,6 +165,9 @@
     <string name="delete_multiple_items_msg">هل تريد إزالة%1$d عنصراً (عناصر) من سجل التنزيل للأبد؟</string>
     <string name="multiselect_item_count">%1$d ملف(ات) فيديو، %2$d ملف(ات) صوت</string>
     <string name="sponsorblock_desc">إزالة أو وضع علامات على الأقسام في مقاطع الفيديو باستخدام SponsorBlock API</string>
+    <string name="music_isolation">عزل الموسيقى</string>
+    <string name="music_isolation_desc">بعد التحميل يتم إنشاء نسخة بالكلام فقط مع إزالة الموسيقى والضوضاء، والمعالجة تتم على الجهاز نفسه. أول مرة يتم تحميل نموذج بحجم 30 ميجا تقريباً مرة واحدة. يتم الاحتفاظ بالملف الأصلي.</string>
+    <string name="music_isolation_failed">فشل عزل الموسيقى، تم الاحتفاظ بالتحميل الأصلي</string>
     <string name="sponsorblock_categories_desc">حدد فئات الSponsorBlock المراد إزالتها او تعليمها في ملف الفيديو</string>
     <string name="sponsorblock_categories">تصنيفات الSponsorBlock</string>
     <string name="app_up_to_date">انت على احدث اصدار</string>

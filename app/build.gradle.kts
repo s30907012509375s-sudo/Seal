@@ -243,6 +243,7 @@ dependencies {
 
     //MMKV (Ultrafast Key-Value storage)
     implementation(libs.mmkv)
+    implementation(libs.onnxruntime.android)
 
     //Unit testing libraries
     testImplementation(libs.junit4)

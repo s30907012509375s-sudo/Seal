@@ -92,6 +92,7 @@ import com.junkfood.seal.util.DownloadUtil.toFormatSorter
 import com.junkfood.seal.util.EXTRACT_AUDIO
 import com.junkfood.seal.util.FORMAT_SELECTION
 import com.junkfood.seal.util.FORMAT_SORTING
+import com.junkfood.seal.util.MUSIC_ISOLATION
 import com.junkfood.seal.util.FileUtil
 import com.junkfood.seal.util.FileUtil.getCookiesFile
 import com.junkfood.seal.util.PLAYLIST
@@ -136,6 +137,7 @@ fun DownloadSettingDialog(
     var thumbnail by remember { mutableStateOf(PreferenceUtil.getValue(THUMBNAIL)) }
     var playlist by remember { mutableStateOf(PreferenceUtil.getValue(PLAYLIST)) }
     var subtitle by remember { mutableStateOf(PreferenceUtil.getValue(SUBTITLE)) }
+    var musicIsolation by remember { mutableStateOf(PreferenceUtil.getValue(MUSIC_ISOLATION)) }
     var formatSelection by FORMAT_SELECTION.booleanState
     var videoFormatPreference by VIDEO_FORMAT.intState
     var videoQuality by VIDEO_QUALITY.intState
@@ -211,6 +213,7 @@ fun DownloadSettingDialog(
             PreferenceUtil.updateValue(CUSTOM_COMMAND, type == DownloadType.Command)
             PreferenceUtil.updateValue(PLAYLIST, playlist)
             PreferenceUtil.updateValue(SUBTITLE, subtitle)
+            PreferenceUtil.updateValue(MUSIC_ISOLATION, musicIsolation)
         }
     }
 
@@ -451,6 +454,12 @@ fun DownloadSettingDialog(
                         thumbnail = !thumbnail
                         updatePreferences()
                     }, label = stringResource(R.string.create_thumbnail)
+                )
+                VideoFilterChip(
+                    selected = musicIsolation, enabled = type != DownloadType.Command, onClick = {
+                        musicIsolation = !musicIsolation
+                        updatePreferences()
+                    }, label = stringResource(R.string.music_isolation)
                 )
             }
 

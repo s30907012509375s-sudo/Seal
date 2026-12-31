@@ -18,8 +18,11 @@ import com.junkfood.seal.util.DownloadUtil
 import com.junkfood.seal.util.Entries
 import com.junkfood.seal.util.FileUtil
 import com.junkfood.seal.util.Format
+import com.junkfood.seal.util.MUSIC_ISOLATION
+import com.junkfood.seal.util.MusicIsolationUtil
 import com.junkfood.seal.util.NotificationUtil
 import com.junkfood.seal.util.PlaylistResult
+import com.junkfood.seal.util.PreferenceUtil.getBoolean
 import com.junkfood.seal.util.PreferenceUtil.getString
 import com.junkfood.seal.util.ToastUtil
 import com.junkfood.seal.util.VideoClip
@@ -534,11 +537,30 @@ object Downloader {
                 notificationId = notificationId,
                 isTaskAborted = !isDownloadingPlaylist
             )
-        }.onSuccess {
+        }.onSuccess { pathList ->
+            var completedPath = pathList.firstOrNull()
+            if (MUSIC_ISOLATION.getBoolean() && completedPath != null) {
+                val isolatedPath = MusicIsolationUtil.isolateMusic(context, completedPath) { percent, stage ->
+                    mutableTaskState.update {
+                        it.copy(progress = percent.toFloat(), progressText = stage)
+                    }
+                    NotificationUtil.notifyProgress(
+                        notificationId = notificationId,
+                        progress = percent,
+                        text = stage,
+                        title = videoInfo.title
+                    )
+                }
+                if (isolatedPath != null) {
+                    completedPath = isolatedPath
+                } else {
+                    ToastUtil.makeToastSuspend(context.getString(R.string.music_isolation_failed))
+                }
+            }
             if (!isDownloadingPlaylist) finishProcessing()
             val text =
-                context.getString(if (it.isEmpty()) R.string.status_completed else R.string.download_finish_notification)
-            FileUtil.createIntentForOpeningFile(it.firstOrNull()).run {
+                context.getString(if (pathList.isEmpty()) R.string.status_completed else R.string.download_finish_notification)
+            FileUtil.createIntentForOpeningFile(completedPath).run {
                 NotificationUtil.finishNotification(
                     notificationId,
                     title = videoInfo.title,
