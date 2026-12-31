@@ -143,11 +143,13 @@ android {
 
     buildTypes {
         release {
-            // Jeal ships as a minified release-type build (much faster startup
-            // than debug) but keeps the .debug applicationId suffix so it
-            // installs side-by-side with the original Seal.
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // Jeal ships as a release-type build (non-debuggable, faster
+            // startup than debug) but WITHOUT R8 minification/resource
+            // shrinking: the minified build crashed on launch on the target
+            // device, and reliability beats APK size here. Keeps the .debug
+            // applicationId suffix so it installs side-by-side with Seal.
+            isMinifyEnabled = false
+            isShrinkResources = false
             applicationIdSuffix = ".debug"
             resValue("string", "app_name", "Jeal")
             proguardFiles(
