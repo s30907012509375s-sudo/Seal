@@ -53,9 +53,13 @@ class App : Application() {
         MMKV.initialize(this)
         // Jeal: default to automatic format selection using the saved quality
         // preference instead of showing the custom format picker every time.
-        if (!PreferenceUtil.containsKey("jeal_auto_format_v1")) {
-            FORMAT_SELECTION.updateBoolean(false)
-            PreferenceUtil.encodeString("jeal_auto_format_v1", "1")
+        try {
+            if (!PreferenceUtil.containsKey("jeal_auto_format_v1")) {
+                FORMAT_SELECTION.updateBoolean(false)
+                PreferenceUtil.encodeString("jeal_auto_format_v1", "1")
+            }
+        } catch (th: Throwable) {
+            th.printStackTrace()
         }
         context = applicationContext
         packageInfo = packageManager.run {
