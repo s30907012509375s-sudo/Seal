@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.util.Log
 import java.io.File
 import java.io.RandomAccessFile
@@ -165,6 +166,13 @@ object MusicIsolationUtil {
             runProcess(command, envInfo, workDir, diagnostics)
             if (!muxed.exists() || muxed.length() == 0L) error("Output file was not created")
             val saved = copyToDestination(context, muxed, output)
+            muxed.delete()
+            MediaScannerConnection.scanFile(
+                context.applicationContext,
+                arrayOf(saved.absolutePath),
+                null,
+                null,
+            )
             onProgress(100, "Music isolation finished")
             saved.absolutePath
         } catch (e: Throwable) {

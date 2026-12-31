@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.IBinder
 import androidx.core.content.getSystemService
 import com.google.android.material.color.DynamicColors
@@ -108,6 +109,31 @@ class App : Application() {
             if (!PreferenceUtil.containsKey("jeal_auto_format_v1")) {
                 FORMAT_SELECTION.updateBoolean(false)
                 PreferenceUtil.encodeString("jeal_auto_format_v1", "1")
+            }
+            if (!PreferenceUtil.containsKey("jeal_download_dir_v1")) {
+                val jealDir = getExternalDownloadDirectory().absolutePath
+                val oldSealDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "Seal"
+                ).absolutePath
+                if (videoDownloadDir == oldSealDir) {
+                    videoDownloadDir = jealDir
+                    if (PreferenceUtil.containsKey(VIDEO_DIRECTORY)) {
+                        VIDEO_DIRECTORY.updateString(jealDir)
+                    }
+                }
+                val oldAudioDir = File(oldSealDir, "Audio").absolutePath
+                if (audioDownloadDir == oldAudioDir) {
+                    val newAudioDir = File(jealDir, "Audio").absolutePath
+                    audioDownloadDir = newAudioDir
+                    if (PreferenceUtil.containsKey(AUDIO_DIRECTORY)) {
+                        AUDIO_DIRECTORY.updateString(newAudioDir)
+                    }
+                }
+                if (COMMAND_DIRECTORY.getString() == oldSealDir) {
+                    COMMAND_DIRECTORY.updateString(jealDir)
+                }
+                PreferenceUtil.encodeString("jeal_download_dir_v1", "1")
             }
         } catch (th: Throwable) {
             th.printStackTrace()
