@@ -50,6 +50,11 @@ import java.io.File
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        // Jeal: context must be initialized before anything touches
+        // PreferenceUtil (its static init reaches App.context via
+        // DatabaseUtil); otherwise startup dies with
+        // UninitializedPropertyAccessException.
+        context = applicationContext
         MMKV.initialize(this)
         // Jeal: default to automatic format selection using the saved quality
         // preference instead of showing the custom format picker every time.
@@ -61,7 +66,6 @@ class App : Application() {
         } catch (th: Throwable) {
             th.printStackTrace()
         }
-        context = applicationContext
         packageInfo = packageManager.run {
             if (Build.VERSION.SDK_INT >= 33) getPackageInfo(
                 packageName, PackageManager.PackageInfoFlags.of(0)
