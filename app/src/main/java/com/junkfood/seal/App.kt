@@ -56,16 +56,6 @@ class App : Application() {
         // UninitializedPropertyAccessException.
         context = applicationContext
         MMKV.initialize(this)
-        // Jeal: default to automatic format selection using the saved quality
-        // preference instead of showing the custom format picker every time.
-        try {
-            if (!PreferenceUtil.containsKey("jeal_auto_format_v1")) {
-                FORMAT_SELECTION.updateBoolean(false)
-                PreferenceUtil.encodeString("jeal_auto_format_v1", "1")
-            }
-        } catch (th: Throwable) {
-            th.printStackTrace()
-        }
         packageInfo = packageManager.run {
             if (Build.VERSION.SDK_INT >= 33) getPackageInfo(
                 packageName, PackageManager.PackageInfoFlags.of(0)
@@ -106,6 +96,21 @@ class App : Application() {
 
         Thread.setDefaultUncaughtExceptionHandler { _, e ->
             startCrashReportActivity(e)
+        }
+
+        // Jeal: default to automatic format selection using the saved quality
+        // preference instead of showing the custom format picker every time.
+        // This MUST run at the end of onCreate: touching PreferenceUtil
+        // triggers its static init, which reaches App.context and
+        // App.applicationScope via DatabaseUtil, so all companion
+        // initialization above must complete first.
+        try {
+            if (!PreferenceUtil.containsKey("jeal_auto_format_v1")) {
+                FORMAT_SELECTION.updateBoolean(false)
+                PreferenceUtil.encodeString("jeal_auto_format_v1", "1")
+            }
+        } catch (th: Throwable) {
+            th.printStackTrace()
         }
     }
 
