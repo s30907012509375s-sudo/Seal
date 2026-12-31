@@ -25,6 +25,8 @@
 -dontobfuscate
 
 -keep class com.yausername.** { *; }
+-keep class ai.onnxruntime.** { *; }
+-keep class com.tencent.mmkv.** { *; }
 -keep class org.apache.commons.compress.archivers.zip.** { *; }
 
 # Keep `Companion` object fields of serializable classes.

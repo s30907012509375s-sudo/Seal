@@ -28,6 +28,10 @@ import okhttp3.Request
 object MusicIsolationUtil {
     private const val TAG = "MusicIsolation"
 
+    /** Human-readable reason for the most recent isolation failure, for diagnostics. */
+    @Volatile var lastError: String? = null
+        private set
+
     private const val MODEL_NAME = "UVR_MDXNET_1_9703.onnx"
     private const val MODEL_URL =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/$MODEL_NAME"
@@ -57,8 +61,13 @@ object MusicIsolationUtil {
         inputPath: String,
         onProgress: (Int, String) -> Unit,
     ): String? {
+        lastError = null
         val input = File(inputPath)
-        if (!input.exists()) return null
+        if (!input.exists()) {
+            lastError = "Downloaded file not found: $inputPath"
+            writeDiagnosticLog(context, input, lastError!!)
+            return null
+        }
         val workDir = File(context.cacheDir, "music_isolation").apply { mkdirs() }
         val wavIn = File(workDir, "input.wav")
         val wavOut = File(workDir, "vocals.wav")
@@ -80,13 +89,17 @@ object MusicIsolationUtil {
                     "-c:a",
                     "pcm_s16le",
                     wavIn.absolutePath,
-                )
+                ),
+                context,
             )
             separate(model, wavIn, wavOut) { p ->
                 onProgress(15 + (p * 0.75f).toInt(), "Isolating music")
             }
             onProgress(92, "Saving voice-only file")
             val output = outputFileFor(input)
+            // Mux into cache first: writing directly next to the download can
+            // fail under scoped storage even when the download itself worked.
+            val muxed = File(workDir, "voice_output.${output.extension}")
             val videoExts = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp", "ts")
             val isVideo = input.extension.lowercase() in videoExts
             val command =
@@ -109,7 +122,7 @@ object MusicIsolationUtil {
                         "-b:a",
                         "160k",
                         "-shortest",
-                        output.absolutePath,
+                        muxed.absolutePath,
                     )
                 } else {
                     listOf(
@@ -121,15 +134,18 @@ object MusicIsolationUtil {
                         "aac",
                         "-b:a",
                         "160k",
-                        output.absolutePath,
+                        muxed.absolutePath,
                     )
                 }
-            runProcess(command)
-            if (!output.exists() || output.length() == 0L) error("Output file was not created")
+            runProcess(command, context)
+            if (!muxed.exists() || muxed.length() == 0L) error("Output file was not created")
+            val saved = copyToDestination(context, muxed, output)
             onProgress(100, "Music isolation finished")
-            output.absolutePath
-        } catch (e: Exception) {
+            saved.absolutePath
+        } catch (e: Throwable) {
             Log.e(TAG, "Music isolation failed", e)
+            lastError = "${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
+            writeDiagnosticLog(context, input, lastError!!, e)
             null
         } finally {
             wavIn.delete()
@@ -161,37 +177,128 @@ object MusicIsolationUtil {
         onProgress(2, "Downloading isolation model (one time, ~30 MB)")
         val tmp = File(dir, "$MODEL_NAME.part")
         val client = OkHttpClient()
-        client.newCall(Request.Builder().url(MODEL_URL).build()).execute().use { response ->
-            if (!response.isSuccessful) error("Model download failed: HTTP ${response.code}")
-            val body = response.body ?: error("Model download failed: empty response")
-            val total = body.contentLength().takeIf { it > 0 } ?: MODEL_SIZE
-            body.byteStream().use { input ->
-                tmp.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var downloaded = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        downloaded += read
-                        onProgress(
-                            2 + (downloaded * 9 / total).toInt().coerceIn(0, 9),
-                            "Downloading isolation model (one time, ~30 MB)",
-                        )
+        var lastFailure: Exception? = null
+        for (attempt in 1..3) {
+            try {
+                val alreadyHave = if (tmp.exists()) tmp.length() else 0L
+                val request =
+                    Request.Builder().url(MODEL_URL).apply {
+                        if (alreadyHave in 1 until MODEL_SIZE) {
+                            header("Range", "bytes=$alreadyHave-")
+                        }
+                    }.build()
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        error("Model download failed: HTTP ${response.code}")
+                    }
+                    val body = response.body ?: error("Model download failed: empty response")
+                    val resume = response.code == 206 && alreadyHave > 0
+                    var downloaded = if (resume) alreadyHave else 0L
+                    body.byteStream().use { input ->
+                        java.io.FileOutputStream(tmp, resume).use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                output.write(buffer, 0, read)
+                                downloaded += read
+                                onProgress(
+                                    2 + (downloaded * 9 / MODEL_SIZE).toInt().coerceIn(0, 9),
+                                    "Downloading isolation model (one time, ~30 MB)",
+                                )
+                            }
+                        }
                     }
                 }
+                if (tmp.length() == MODEL_SIZE) break
+                lastFailure =
+                    IllegalStateException(
+                        "Model download incomplete: ${tmp.length()}/$MODEL_SIZE bytes"
+                    )
+            } catch (e: Exception) {
+                lastFailure = e
+                Log.w(TAG, "Model download attempt $attempt failed", e)
             }
+            if (attempt == 3) throw lastFailure ?: IllegalStateException("Model download failed")
         }
         if (tmp.length() != MODEL_SIZE) {
-            tmp.delete()
-            error("Model download incomplete")
+            error("Model download incomplete: ${tmp.length()}/$MODEL_SIZE bytes")
         }
         if (model.exists()) model.delete()
         check(tmp.renameTo(model)) { "Could not save isolation model" }
         return model
     }
 
+    private fun copyToDestination(context: Context, muxed: File, output: File): File {
+        try {
+            output.parentFile?.mkdirs()
+            muxed.inputStream().use { input ->
+                output.outputStream().use { input.copyTo(it) }
+            }
+            if (output.exists() && output.length() > 0) return output
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not write next to download, using app folder", e)
+        }
+        // Scoped-storage fallback: app-specific external folder (no permission needed).
+        val fallbackDir =
+            File(context.getExternalFilesDir(null) ?: context.filesDir, "Jeal").apply { mkdirs() }
+        var fallback = File(fallbackDir, output.name)
+        var index = 1
+        while (fallback.exists()) {
+            fallback = File(fallbackDir, "${output.nameWithoutExtension} ($index).${output.extension}")
+            index++
+        }
+        muxed.inputStream().use { input ->
+            fallback.outputStream().use { input.copyTo(it) }
+        }
+        check(fallback.exists() && fallback.length() > 0) { "Could not save voice-only file" }
+        return fallback
+    }
+
+    private fun writeDiagnosticLog(
+        context: Context,
+        input: File,
+        reason: String,
+        cause: Throwable? = null,
+    ) {
+        val text = buildString {
+            appendLine("Jeal music isolation failure")
+            appendLine("Time: ${java.util.Date()}")
+            appendLine("Input: ${input.absolutePath} (exists=${input.exists()}, size=${input.length()})")
+            appendLine("Reason: $reason")
+            appendLine("Android: ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})")
+            appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+            appendLine("ABIs: ${android.os.Build.SUPPORTED_ABIS.joinToString()}")
+            cause?.let { appendLine(it.stackTraceToString()) }
+        }
+        // Next to the download if writable, otherwise app folder; both screenshot-able.
+        val targets =
+            listOfNotNull(
+                input.parentFile?.let { File(it, "jeal_isolation_log.txt") },
+                File(context.getExternalFilesDir(null) ?: context.filesDir, "jeal_isolation_log.txt"),
+            )
+        for (target in targets) {
+            try {
+                target.writeText(text)
+                return
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not write diagnostic log to $target", e)
+            }
+        }
+    }
+
     private fun findFfmpeg(context: Context): File? {
+        // youtubedl-android ships FFmpeg as a native executable named
+        // libffmpeg.so in the app's native library dir, and/or extracted
+        // under noBackupFilesDir/youtubedl-android. Search both, then verify
+        // the candidate actually runs (it may need LD_LIBRARY_PATH for its
+        // bundled shared libraries).
+        val candidates = linkedSetOf<File>()
+        val nativeDir = context.applicationInfo.nativeLibraryDir?.let { File(it) }
+        if (nativeDir != null) {
+            candidates += File(nativeDir, "libffmpeg.so")
+            candidates += File(nativeDir, "ffmpeg")
+        }
         val roots =
             listOfNotNull(
                 File(context.noBackupFilesDir, "youtubedl-android"),
@@ -200,18 +307,44 @@ object MusicIsolationUtil {
             )
         for (root in roots) {
             if (!root.exists()) continue
-            val found =
-                root.walkTopDown().maxDepth(6).firstOrNull {
-                    it.isFile && it.name == "ffmpeg" && it.canExecute()
+            root.walkTopDown().maxDepth(6).forEach {
+                if (it.isFile && (it.name == "ffmpeg" || it.name == "libffmpeg.so")) {
+                    candidates += it
                 }
-            if (found != null) return found
+            }
+        }
+        for (candidate in candidates) {
+            if (!candidate.exists()) continue
+            try {
+                candidate.setExecutable(true, false)
+            } catch (e: Exception) {
+                // native lib dir files are already executable
+            }
+            try {
+                runProcess(listOf(candidate.absolutePath, "-version"), context)
+                Log.d(TAG, "Using FFmpeg at ${candidate.absolutePath}")
+                return candidate
+            } catch (e: Exception) {
+                Log.w(TAG, "FFmpeg candidate not runnable: ${candidate.absolutePath}", e)
+            }
         }
         return null
     }
 
-    private fun runProcess(command: List<String>) {
-        val process =
-            ProcessBuilder(command).redirectErrorStream(true).start()
+    private fun runProcess(command: List<String>, context: Context? = null) {
+        val builder = ProcessBuilder(command).redirectErrorStream(true)
+        if (context != null) {
+            val libPaths =
+                listOfNotNull(
+                    File(command.first()).parent,
+                    context.applicationInfo.nativeLibraryDir,
+                    File(context.noBackupFilesDir, "youtubedl-android").absolutePath,
+                    File(context.noBackupFilesDir, "youtubedl-android/ffmpeg").absolutePath,
+                    File(context.noBackupFilesDir, "youtubedl-android/ffmpeg/lib").absolutePath,
+                ).joinToString(":")
+            builder.environment()["LD_LIBRARY_PATH"] = libPaths
+        }
+        val process = builder.start()
         val output = process.inputStream.bufferedReader().readText()
         val code = process.waitFor()
         if (code != 0) {

@@ -65,17 +65,17 @@ val abiFilterList = (properties["ABI_FILTERS"] as String).split(';')
 
 
 android {
-    if (keystorePropertiesFile.exists()) {
-        val keystoreProperties = Properties()
-        keystoreProperties.load(FileInputStream(keystorePropertiesFile))
-        signingConfigs {
-            getByName("debug")
-            {
-                keyAlias = keystoreProperties["keyAlias"].toString()
-                keyPassword = keystoreProperties["keyPassword"].toString()
-                storeFile = file(keystoreProperties["storeFile"]!!)
-                storePassword = keystoreProperties["storePassword"].toString()
-            }
+    // Jeal personal fork: fixed debug keystore committed to the repo so every
+    // build has the same signature and updates install in place without
+    // uninstalling first. This is a debug key for personal use only; it must
+    // never be used to sign anything distributed publicly as trusted.
+    signingConfigs {
+        getByName("debug") {
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            storeFile = file("jeal-debug.keystore")
+            storePassword = "android"
+            storeType = "PKCS12"
         }
     }
 
@@ -143,18 +143,20 @@ android {
 
     buildTypes {
         release {
+            // Jeal ships as a minified release-type build (much faster startup
+            // than debug) but keeps the .debug applicationId suffix so it
+            // installs side-by-side with the original Seal.
             isMinifyEnabled = true
+            isShrinkResources = true
+            applicationIdSuffix = ".debug"
+            resValue("string", "app_name", "Jeal")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
             )
-            if (keystorePropertiesFile.exists()) {
-                signingConfig = signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
         debug {
-            if (keystorePropertiesFile.exists()) {
-                signingConfig = signingConfigs.getByName("debug")
-            }
+            signingConfig = signingConfigs.getByName("debug")
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             resValue("string", "app_name", "Jeal")
@@ -252,7 +254,7 @@ dependencies {
 //  androidTestImplementation(libs.androidx.compose.ui.test)
 
     //UI debugging library for Jetpack Compose
-    implementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.tooling)
 
 }
 

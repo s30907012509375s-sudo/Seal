@@ -11,8 +11,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Build debug APK (arm64, v1.13.1 base)
-        run: ./gradlew assembleDebug -PnoSplits --stacktrace
+      - name: Build Jeal release APK (arm64, v1.13.1 base)
+        run: ./gradlew assembleRelease -PnoSplits --stacktrace
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

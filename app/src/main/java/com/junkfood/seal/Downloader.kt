@@ -554,7 +554,11 @@ object Downloader {
                 if (isolatedPath != null) {
                     completedPath = isolatedPath
                 } else {
-                    ToastUtil.makeToastSuspend(context.getString(R.string.music_isolation_failed))
+                    val reason = MusicIsolationUtil.lastError
+                    ToastUtil.makeToastSuspend(
+                        context.getString(R.string.music_isolation_failed) +
+                            (reason?.let { "\n$it" } ?: "")
+                    )
                 }
             }
             if (!isDownloadingPlaylist) finishProcessing()

@@ -19,6 +19,7 @@ import com.junkfood.seal.ui.page.settings.directory.Directory
 import com.junkfood.seal.util.AUDIO_DIRECTORY
 import com.junkfood.seal.util.COMMAND_DIRECTORY
 import com.junkfood.seal.util.DownloadUtil
+import com.junkfood.seal.util.FORMAT_SELECTION
 import com.junkfood.seal.util.FileUtil
 import com.junkfood.seal.util.FileUtil.createEmptyFile
 import com.junkfood.seal.util.FileUtil.getCookiesFile
@@ -27,6 +28,7 @@ import com.junkfood.seal.util.FileUtil.getExternalPrivateDownloadDirectory
 import com.junkfood.seal.util.NotificationUtil
 import com.junkfood.seal.util.PreferenceUtil
 import com.junkfood.seal.util.PreferenceUtil.getString
+import com.junkfood.seal.util.PreferenceUtil.updateBoolean
 import com.junkfood.seal.util.PreferenceUtil.updateString
 import com.junkfood.seal.util.SDCARD_URI
 import com.junkfood.seal.util.UpdateUtil
@@ -49,6 +51,12 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         MMKV.initialize(this)
+        // Jeal: default to automatic format selection using the saved quality
+        // preference instead of showing the custom format picker every time.
+        if (!PreferenceUtil.containsKey("jeal_auto_format_v1")) {
+            FORMAT_SELECTION.updateBoolean(false)
+            PreferenceUtil.encodeString("jeal_auto_format_v1", "1")
+        }
         context = applicationContext
         packageInfo = packageManager.run {
             if (Build.VERSION.SDK_INT >= 33) getPackageInfo(
