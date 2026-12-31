@@ -148,6 +148,8 @@ object DownloadUtil {
                 }
                 if (extractAudio) {
                     addOption("-x")
+                } else if (!formatSorting) {
+                    videoFormatFilter(videoResolution)?.let { addOption("-f", it) }
                 }
                 applyFormatSorter(this@with, toFormatSorter())
                 if (cookies) {
@@ -324,6 +326,9 @@ object DownloadUtil {
                     addOption("--audio-multistreams")
                 }
             } else {
+                if (!formatSorting) {
+                    videoFormatFilter(videoResolution)?.let { addOption("-f", it) }
+                }
                 applyFormatSorter(this, toFormatSorter())
             }
             if (downloadSubtitle) {
@@ -361,6 +366,17 @@ object DownloadUtil {
         }
     }
 
+
+    private fun videoFormatFilter(videoResolution: Int): String? = when (videoResolution) {
+        1 -> "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b"
+        2 -> "bv*[height<=1440]+ba/b[height<=1440]/bv*+ba/b"
+        3 -> "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
+        4 -> "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
+        5 -> "bv*[height<=480]+ba/b[height<=480]/wv*+wa/w"
+        6 -> "bv*[height<=360]+ba/b[height<=360]/wv*+wa/w"
+        7 -> "wv*+wa/w"
+        else -> null
+    }
 
     @CheckResult
     private fun DownloadPreferences.toAudioFormatSorter(): String = this.run {

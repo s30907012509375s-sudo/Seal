@@ -365,11 +365,32 @@ object Downloader {
                             title = videoInfo.title, notificationId = notificationId,
                             error = it.message.toString()
                         )
-                    }.onSuccess {
+                    }.onSuccess { pathList ->
+                        var completedPath = pathList.firstOrNull()
+                        if (MUSIC_ISOLATION.getBoolean() && completedPath != null) {
+                            val isolatedPath =
+                                MusicIsolationUtil.isolateMusic(context, completedPath) { percent, stage ->
+                                    NotificationUtil.notifyProgress(
+                                        notificationId = notificationId,
+                                        progress = percent,
+                                        text = stage,
+                                        title = videoInfo.title
+                                    )
+                                }
+                            if (isolatedPath != null) {
+                                completedPath = isolatedPath
+                            } else {
+                                val reason = MusicIsolationUtil.lastError
+                                ToastUtil.makeToastSuspend(
+                                    context.getString(R.string.music_isolation_failed) +
+                                        (reason?.let { "\n$it" } ?: "")
+                                )
+                            }
+                        }
                         val text =
-                            context.getString(if (it.isEmpty()) R.string.status_completed else R.string.download_finish_notification)
+                            context.getString(if (pathList.isEmpty()) R.string.status_completed else R.string.download_finish_notification)
 
-                        FileUtil.createIntentForOpeningFile(it.firstOrNull()).run {
+                        FileUtil.createIntentForOpeningFile(completedPath).run {
                             NotificationUtil.finishNotification(
                                 notificationId,
                                 title = videoInfo.title,

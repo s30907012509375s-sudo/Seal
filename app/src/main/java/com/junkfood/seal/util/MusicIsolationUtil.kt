@@ -52,8 +52,9 @@ object MusicIsolationUtil {
     private const val DIM_F = 2048
     private const val DIM_T = 256
     private const val CHUNK = HOP * (DIM_T - 1) // 261120 samples per chunk
-    private const val OVERLAP = CHUNK / 4
+    private const val OVERLAP = 8192 // ~0.186s, still > N_FFT (6144) for clean cross-fade
     private const val STEP = CHUNK - OVERLAP
+    private const val COMPENSATE = 1.03f
 
     private val window =
         FloatArray(N_FFT) { i -> (0.5 - 0.5 * cos(2.0 * PI * i / N_FFT)).toFloat() }
@@ -561,13 +562,18 @@ object MusicIsolationUtil {
         val totalSamples = reader.totalSamples
         val writer = WavWriter(wavOut, totalSamples)
         val env = OrtEnvironment.getEnvironment()
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val sessionOptions =
             OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
+                setIntraOpNumThreads(threads)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
+                    .onFailure { Log.w(TAG, "XNNPACK unavailable, falling back to CPU EP", it) }
             }
         env.createSession(model.absolutePath, sessionOptions).use { session ->
             val fft = Fft6144()
             val inputBuffer = FloatArray(4 * DIM_F * DIM_T)
+            val outputBuffer = FloatArray(4 * DIM_F * DIM_T)
             var carry = FloatArray(2 * OVERLAP)
             var pos = 0L
             var first = true
@@ -576,16 +582,13 @@ object MusicIsolationUtil {
                 val segment = reader.readStereo(pos, CHUNK) // [2][CHUNK], zero padded
                 fillModelInput(segment, inputBuffer, fft)
                 val shape = longArrayOf(1, 4, DIM_F.toLong(), DIM_T.toLong())
-                val output =
-                    OnnxTensor.createTensor(env, FloatBuffer.wrap(inputBuffer), shape).use { tensor
-                        ->
-                        session.run(mapOf("input" to tensor)).use { result ->
-                            @Suppress("UNCHECKED_CAST")
-                            val array = result[0].value as Array<Array<Array<FloatArray>>>
-                            array[0]
-                        }
+                OnnxTensor.createTensor(env, FloatBuffer.wrap(inputBuffer), shape).use { tensor ->
+                    session.run(mapOf("input" to tensor)).use { result ->
+                        val outTensor = result[0] as OnnxTensor
+                        outTensor.floatBuffer.get(outputBuffer)
                     }
-                val vocals = inverseStft(output, fft) // [2][CHUNK]
+                }
+                val vocals = inverseStft(outputBuffer, fft) // [2][CHUNK]
                 // Cross-fade overlap with the previous chunk's tail.
                 for (ch in 0..1) {
                     for (i in 0 until OVERLAP) {
@@ -642,17 +645,19 @@ object MusicIsolationUtil {
     }
 
     /** Inverse STFT of the model output [4][DIM_F][DIM_T] back to a stereo chunk. */
-    private fun inverseStft(output: Array<Array<FloatArray>>, fft: Fft6144): Array<FloatArray> {
+    private fun inverseStft(output: FloatArray, fft: Fft6144): Array<FloatArray> {
         val result = Array(2) { FloatArray(CHUNK) }
         val re = FloatArray(N_FFT)
         val im = FloatArray(N_FFT)
         for (ch in 0..1) {
+            val realBase = (ch * 2) * DIM_F * DIM_T
+            val imagBase = (ch * 2 + 1) * DIM_F * DIM_T
             for (t in 0 until DIM_T) {
                 java.util.Arrays.fill(re, 0f)
                 java.util.Arrays.fill(im, 0f)
                 for (f in 0 until DIM_F) {
-                    re[f] = output[ch * 2][f][t]
-                    im[f] = output[ch * 2 + 1][f][t]
+                    re[f] = output[realBase + f * DIM_T + t] * COMPENSATE
+                    im[f] = output[imagBase + f * DIM_T + t] * COMPENSATE
                 }
                 // Bins DIM_F..HALF_FFT stay zero (freq_pad); mirror 1..DIM_F-1 for a real signal.
                 for (f in 1 until DIM_F) {
