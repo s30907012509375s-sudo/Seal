@@ -36,26 +36,27 @@ object MusicIsolationUtil {
     @Volatile var lastError: String? = null
         private set
 
-    private const val MODEL_NAME = "UVR_MDXNET_1_9703.onnx"
+    private const val MODEL_NAME = "UVR-MDX-NET-Voc_FT.onnx"
+    private const val LEGACY_MODEL_NAME = "UVR_MDXNET_1_9703.onnx"
     private const val MODEL_URL =
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/$MODEL_NAME"
-    private const val MODEL_SIZE = 29_704_740L
+    private const val MODEL_SIZE = 66_762_795L
 
     // MDX-Net parameters verified against TRvlvr model_data.json
-    // (UVR_MDXNET_1_9703 tail MD5: a3cd63058945e777505c01d2507daf37).
-    // Note: sherpa-onnx's embedded metadata mistakenly writes n_fft=4096
-    // (dim_f * 2), whereas the actual model was trained with n_fft=6144
-    // (3073 bins, keeping bins 0..2047 and zero-padding bins 2048..3072).
+    // (UVR-MDX-NET-Voc_FT tail MD5: 77d07b2667ddf05b9e3175941b4454a0).
+    // Note: sherpa-onnx's embedded metadata mistakenly writes n_fft=6144
+    // (dim_f * 2), whereas the actual model was trained with n_fft=7680
+    // (3841 bins, keeping bins 0..3071 and zero-padding bins 3072..3840).
     private const val SAMPLE_RATE = 44100
-    private const val N_FFT = 6144
-    private const val HALF_FFT = N_FFT / 2 // 3072
+    private const val N_FFT = 7680
+    private const val HALF_FFT = N_FFT / 2 // 3840
     private const val HOP = 1024
-    private const val DIM_F = 2048
+    private const val DIM_F = 3072
     private const val DIM_T = 256
     private const val CHUNK = HOP * (DIM_T - 1) // 261120 samples per chunk
-    private const val OVERLAP = 8192 // ~0.186s, still > N_FFT (6144) for clean cross-fade
+    private const val OVERLAP = 8192 // ~0.186s, still > N_FFT (7680) for clean cross-fade
     private const val STEP = CHUNK - OVERLAP
-    private const val COMPENSATE = 1.03f
+    private const val COMPENSATE = 1.021f
 
     private val window =
         FloatArray(N_FFT) { i -> (0.5 - 0.5 * cos(2.0 * PI * i / N_FFT)).toFloat() }
@@ -167,9 +168,18 @@ object MusicIsolationUtil {
             if (!muxed.exists() || muxed.length() == 0L) error("Output file was not created")
             val saved = copyToDestination(context, muxed, output)
             muxed.delete()
+            val deletedOriginal =
+                if (saved.exists() && saved.length() > 0L && saved.canonicalPath != input.canonicalPath) {
+                    runCatching { input.delete() }.getOrDefault(false)
+                } else {
+                    false
+                }
+            val scanPaths =
+                if (deletedOriginal) arrayOf(saved.absolutePath, input.absolutePath)
+                else arrayOf(saved.absolutePath)
             MediaScannerConnection.scanFile(
                 context.applicationContext,
-                arrayOf(saved.absolutePath),
+                scanPaths,
                 null,
                 null,
             )
@@ -205,9 +215,12 @@ object MusicIsolationUtil {
 
     private fun ensureModel(context: Context, onProgress: (Int, String) -> Unit): File {
         val dir = File(context.filesDir, "models").apply { mkdirs() }
+        // Remove the smaller legacy model once upgraded to save storage.
+        runCatching { File(dir, LEGACY_MODEL_NAME).delete() }
+        runCatching { File(dir, "$LEGACY_MODEL_NAME.part").delete() }
         val model = File(dir, MODEL_NAME)
         if (model.exists() && model.length() == MODEL_SIZE) return model
-        onProgress(2, "Downloading isolation model (one time, ~30 MB)")
+        onProgress(2, "Downloading isolation model (one time, ~64 MB)")
         val tmp = File(dir, "$MODEL_NAME.part")
         val client = OkHttpClient()
         var lastFailure: Exception? = null
@@ -237,7 +250,7 @@ object MusicIsolationUtil {
                                 downloaded += read
                                 onProgress(
                                     2 + (downloaded * 9 / MODEL_SIZE).toInt().coerceIn(0, 9),
-                                    "Downloading isolation model (one time, ~30 MB)",
+                                    "Downloading isolation model (one time, ~64 MB)",
                                 )
                             }
                         }
@@ -579,7 +592,7 @@ object MusicIsolationUtil {
                     .onFailure { Log.w(TAG, "XNNPACK unavailable, falling back to CPU EP", it) }
             }
         env.createSession(model.absolutePath, sessionOptions).use { session ->
-            val fft = Fft6144()
+            val fft = Fft7680()
             val inputBuffer = FloatArray(4 * DIM_F * DIM_T)
             val outputBuffer = FloatArray(4 * DIM_F * DIM_T)
             var carry = FloatArray(2 * OVERLAP)
@@ -629,7 +642,7 @@ object MusicIsolationUtil {
     }
 
     /** STFT of a stereo chunk into the model input layout [4][DIM_F][DIM_T]. */
-    private fun fillModelInput(segment: Array<FloatArray>, input: FloatArray, fft: Fft6144) {
+    private fun fillModelInput(segment: Array<FloatArray>, input: FloatArray, fft: Fft7680) {
         val re = FloatArray(N_FFT)
         val im = FloatArray(N_FFT)
         for (ch in 0..1) {
@@ -653,7 +666,7 @@ object MusicIsolationUtil {
     }
 
     /** Inverse STFT of the model output [4][DIM_F][DIM_T] back to a stereo chunk. */
-    private fun inverseStft(output: FloatArray, fft: Fft6144): Array<FloatArray> {
+    private fun inverseStft(output: FloatArray, fft: Fft7680): Array<FloatArray> {
         val result = Array(2) { FloatArray(CHUNK) }
         val re = FloatArray(N_FFT)
         val im = FloatArray(N_FFT)
@@ -698,14 +711,18 @@ object MusicIsolationUtil {
     }
 
     /**
-     * Mixed-radix Cooley-Tukey FFT for N = 6144 = 3 * 2048 (matching UVR_MDXNET_1_9703).
-     * Splits the input into three length-2048 radix-2 FFTs and combines with a 3-point DFT.
+     * Mixed-radix Cooley-Tukey FFT for N = 7680 = 5 * 3 * 512 (matching UVR-MDX-NET-Voc_FT).
      * Inverse includes 1/N scaling. Precomputes twiddle factors and reuses scratch buffers.
      */
-    private class Fft6144 {
-        private val sub = 2048
-        private val n = 6144
+    private class Fft7680 {
+        private val sub = 512
+        private val mSize = 1536 // 3 * 512
+        private val n = 7680 // 5 * 1536
         private val sqrt3Over2 = (kotlin.math.sqrt(3.0) / 2.0).toFloat()
+        private val c1 = cos(2.0 * PI / 5.0).toFloat()
+        private val s1Mag = sin(2.0 * PI / 5.0).toFloat()
+        private val c2 = cos(4.0 * PI / 5.0).toFloat()
+        private val s2Mag = sin(4.0 * PI / 5.0).toFloat()
 
         private val bitRev =
             IntArray(sub).also { table ->
@@ -721,72 +738,158 @@ object MusicIsolationUtil {
                 }
             }
 
-        private val tw1Re = FloatArray(sub) { k -> cos(2.0 * PI * k / n).toFloat() }
-        private val tw1Im = FloatArray(sub) { k -> sin(2.0 * PI * k / n).toFloat() }
-        private val tw2Re = FloatArray(sub) { k -> cos(4.0 * PI * k / n).toFloat() }
-        private val tw2Im = FloatArray(sub) { k -> sin(4.0 * PI * k / n).toFloat() }
+        private val r2Cos = Array(9) { stage ->
+            val half = 1 shl stage
+            val step = 2.0 * PI / (half shl 1)
+            FloatArray(half) { k -> cos(step * k).toFloat() }
+        }
+        private val r2Sin = Array(9) { stage ->
+            val half = 1 shl stage
+            val step = 2.0 * PI / (half shl 1)
+            FloatArray(half) { k -> sin(step * k).toFloat() }
+        }
 
-        private val r0Re = FloatArray(sub)
-        private val r0Im = FloatArray(sub)
-        private val r1Re = FloatArray(sub)
-        private val r1Im = FloatArray(sub)
-        private val r2Re = FloatArray(sub)
-        private val r2Im = FloatArray(sub)
+        private val tw3_1Re = FloatArray(sub) { k -> cos(2.0 * PI * k / mSize).toFloat() }
+        private val tw3_1Im = FloatArray(sub) { k -> sin(2.0 * PI * k / mSize).toFloat() }
+        private val tw3_2Re = FloatArray(sub) { k -> cos(4.0 * PI * k / mSize).toFloat() }
+        private val tw3_2Im = FloatArray(sub) { k -> sin(4.0 * PI * k / mSize).toFloat() }
 
-        private val subStageRe = FloatArray(sub / 2)
-        private val subStageIm = FloatArray(sub / 2)
+        private val tw5Re = Array(4) { idx ->
+            val p = idx + 1
+            FloatArray(mSize) { k -> cos(2.0 * PI * p * k / n).toFloat() }
+        }
+        private val tw5Im = Array(4) { idx ->
+            val p = idx + 1
+            FloatArray(mSize) { k -> sin(2.0 * PI * p * k / n).toFloat() }
+        }
+
+        private val s0Re = FloatArray(sub)
+        private val s0Im = FloatArray(sub)
+        private val s1Re = FloatArray(sub)
+        private val s1Im = FloatArray(sub)
+        private val s2Re = FloatArray(sub)
+        private val s2Im = FloatArray(sub)
+
+        private val qRe = Array(5) { FloatArray(mSize) }
+        private val qIm = Array(5) { FloatArray(mSize) }
 
         fun compute(re: FloatArray, im: FloatArray, inverse: Boolean) {
+            for (m in 0 until mSize) {
+                val base = m * 5
+                for (p in 0 until 5) {
+                    qRe[p][m] = re[base + p]
+                    qIm[p][m] = im[base + p]
+                }
+            }
+            for (p in 0 until 5) {
+                fft1536(qRe[p], qIm[p], inverse)
+            }
+            val twSign = if (inverse) 1f else -1f
+            val s1 = if (inverse) s1Mag else -s1Mag
+            val s2 = if (inverse) s2Mag else -s2Mag
+            val invN = if (inverse) 1f / n else 1f
+            for (k in 0 until mSize) {
+                val x0r = qRe[0][k]
+                val x0i = qIm[0][k]
+
+                val w1r = tw5Re[0][k]
+                val w1i = twSign * tw5Im[0][k]
+                val x1r = qRe[1][k] * w1r - qIm[1][k] * w1i
+                val x1i = qRe[1][k] * w1i + qIm[1][k] * w1r
+
+                val w2r = tw5Re[1][k]
+                val w2i = twSign * tw5Im[1][k]
+                val x2r = qRe[2][k] * w2r - qIm[2][k] * w2i
+                val x2i = qRe[2][k] * w2i + qIm[2][k] * w2r
+
+                val w3r = tw5Re[2][k]
+                val w3i = twSign * tw5Im[2][k]
+                val x3r = qRe[3][k] * w3r - qIm[3][k] * w3i
+                val x3i = qRe[3][k] * w3i + qIm[3][k] * w3r
+
+                val w4r = tw5Re[3][k]
+                val w4i = twSign * tw5Im[3][k]
+                val x4r = qRe[4][k] * w4r - qIm[4][k] * w4i
+                val x4i = qRe[4][k] * w4i + qIm[4][k] * w4r
+
+                val t1r = x1r + x4r
+                val t1i = x1i + x4i
+                val t2r = x2r + x3r
+                val t2i = x2i + x3i
+                val t3r = x1r - x4r
+                val t3i = x1i - x4i
+                val t4r = x2r - x3r
+                val t4i = x2i - x3i
+
+                re[k] = (x0r + t1r + t2r) * invN
+                im[k] = (x0i + t1i + t2i) * invN
+
+                val m1r = x0r + c1 * t1r + c2 * t2r
+                val m1i = x0i + c1 * t1i + c2 * t2i
+                val n1r = s1 * t3i + s2 * t4i
+                val n1i = s1 * t3r + s2 * t4r
+                re[k + mSize] = (m1r - n1r) * invN
+                im[k + mSize] = (m1i + n1i) * invN
+                re[k + 4 * mSize] = (m1r + n1r) * invN
+                im[k + 4 * mSize] = (m1i - n1i) * invN
+
+                val m2r = x0r + c2 * t1r + c1 * t2r
+                val m2i = x0i + c2 * t1i + c1 * t2i
+                val n2r = s2 * t3i - s1 * t4i
+                val n2i = s2 * t3r - s1 * t4r
+                re[k + 2 * mSize] = (m2r - n2r) * invN
+                im[k + 2 * mSize] = (m2i + n2i) * invN
+                re[k + 3 * mSize] = (m2r + n2r) * invN
+                im[k + 3 * mSize] = (m2i - n2i) * invN
+            }
+        }
+
+        private fun fft1536(re: FloatArray, im: FloatArray, inverse: Boolean) {
             for (m in 0 until sub) {
                 val i0 = m * 3
-                r0Re[m] = re[i0]
-                r0Im[m] = im[i0]
-                r1Re[m] = re[i0 + 1]
-                r1Im[m] = im[i0 + 1]
-                r2Re[m] = re[i0 + 2]
-                r2Im[m] = im[i0 + 2]
+                s0Re[m] = re[i0]
+                s0Im[m] = im[i0]
+                s1Re[m] = re[i0 + 1]
+                s1Im[m] = im[i0 + 1]
+                s2Re[m] = re[i0 + 2]
+                s2Im[m] = im[i0 + 2]
             }
-            fftRadix2(r0Re, r0Im, inverse)
-            fftRadix2(r1Re, r1Im, inverse)
-            fftRadix2(r2Re, r2Im, inverse)
-
+            fft512(s0Re, s0Im, inverse)
+            fft512(s1Re, s1Im, inverse)
+            fft512(s2Re, s2Im, inverse)
             val twSign = if (inverse) 1f else -1f
             val w3Im = if (inverse) sqrt3Over2 else -sqrt3Over2
-            val invN = if (inverse) 1f / n else 1f
             for (k in 0 until sub) {
-                val aRe = r0Re[k]
-                val aIm = r0Im[k]
-
-                val w1r = tw1Re[k]
-                val w1i = twSign * tw1Im[k]
-                val bRe = r1Re[k] * w1r - r1Im[k] * w1i
-                val bIm = r1Re[k] * w1i + r1Im[k] * w1r
-
-                val w2r = tw2Re[k]
-                val w2i = twSign * tw2Im[k]
-                val cRe = r2Re[k] * w2r - r2Im[k] * w2i
-                val cIm = r2Re[k] * w2i + r2Im[k] * w2r
+                val aRe = s0Re[k]
+                val aIm = s0Im[k]
+                val w1r = tw3_1Re[k]
+                val w1i = twSign * tw3_1Im[k]
+                val bRe = s1Re[k] * w1r - s1Im[k] * w1i
+                val bIm = s1Re[k] * w1i + s1Im[k] * w1r
+                val w2r = tw3_2Re[k]
+                val w2i = twSign * tw3_2Im[k]
+                val cRe = s2Re[k] * w2r - s2Im[k] * w2i
+                val cIm = s2Re[k] * w2i + s2Im[k] * w2r
 
                 val t1Re = bRe + cRe
                 val t1Im = bIm + cIm
                 val t2Re = bRe - cRe
                 val t2Im = bIm - cIm
-
                 val mRe = aRe - 0.5f * t1Re
                 val mIm = aIm - 0.5f * t1Im
-                val sRe = w3Im * t2Im
-                val sIm = w3Im * t2Re
+                val sr = w3Im * t2Im
+                val si = w3Im * t2Re
 
-                re[k] = (aRe + t1Re) * invN
-                im[k] = (aIm + t1Im) * invN
-                re[k + sub] = (mRe - sRe) * invN
-                im[k + sub] = (mIm + sIm) * invN
-                re[k + 2 * sub] = (mRe + sRe) * invN
-                im[k + 2 * sub] = (mIm - sIm) * invN
+                re[k] = aRe + t1Re
+                im[k] = aIm + t1Im
+                re[k + sub] = mRe - sr
+                im[k + sub] = mIm + si
+                re[k + 2 * sub] = mRe + sr
+                im[k + 2 * sub] = mIm - si
             }
         }
 
-        private fun fftRadix2(re: FloatArray, im: FloatArray, inverse: Boolean) {
+        private fun fft512(re: FloatArray, im: FloatArray, inverse: Boolean) {
             for (i in 0 until sub) {
                 val j = bitRev[i]
                 if (i < j) {
@@ -798,21 +901,18 @@ object MusicIsolationUtil {
                     im[j] = tmp
                 }
             }
-            val sign = if (inverse) 2.0 else -2.0
+            val sign = if (inverse) 1f else -1f
             var len = 2
+            var stage = 0
             while (len <= sub) {
                 val half = len shr 1
-                val step = sign * PI / len
-                for (k in 0 until half) {
-                    val a = step * k
-                    subStageRe[k] = cos(a).toFloat()
-                    subStageIm[k] = sin(a).toFloat()
-                }
+                val cs = r2Cos[stage]
+                val sn = r2Sin[stage]
                 var i = 0
                 while (i < sub) {
                     for (k in 0 until half) {
-                        val wr = subStageRe[k]
-                        val wi = subStageIm[k]
+                        val wr = cs[k]
+                        val wi = sign * sn[k]
                         val idx1 = i + k
                         val idx2 = idx1 + half
                         val uRe = re[idx1]
@@ -827,6 +927,7 @@ object MusicIsolationUtil {
                     i += len
                 }
                 len = len shl 1
+                stage++
             }
         }
     }
