@@ -12,6 +12,9 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
+import com.yausername.aria2c.Aria2c
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -71,8 +74,11 @@ object MusicIsolationUtil {
         val workDir = File(context.cacheDir, "music_isolation").apply { mkdirs() }
         val wavIn = File(workDir, "input.wav")
         val wavOut = File(workDir, "vocals.wav")
+        val diagnostics = StringBuilder()
         return try {
-            val ffmpeg = findFfmpeg(context) ?: error("FFmpeg binary not found")
+            val envInfo = prepareYoutubeDlFfmpegEnv(context, diagnostics)
+            val ffmpeg = findFfmpeg(context, envInfo, diagnostics)
+                ?: error(buildFfmpegNotFoundMessage(diagnostics))
             val model = ensureModel(context, onProgress)
             onProgress(12, "Extracting audio")
             runProcess(
@@ -90,7 +96,9 @@ object MusicIsolationUtil {
                     "pcm_s16le",
                     wavIn.absolutePath,
                 ),
-                context,
+                envInfo,
+                workDir,
+                diagnostics,
             )
             separate(model, wavIn, wavOut) { p ->
                 onProgress(15 + (p * 0.75f).toInt(), "Isolating music")
@@ -137,7 +145,7 @@ object MusicIsolationUtil {
                         muxed.absolutePath,
                     )
                 }
-            runProcess(command, context)
+            runProcess(command, envInfo, workDir, diagnostics)
             if (!muxed.exists() || muxed.length() == 0L) error("Output file was not created")
             val saved = copyToDestination(context, muxed, output)
             onProgress(100, "Music isolation finished")
@@ -145,7 +153,7 @@ object MusicIsolationUtil {
         } catch (e: Throwable) {
             Log.e(TAG, "Music isolation failed", e)
             lastError = "${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
-            writeDiagnosticLog(context, input, lastError!!, e)
+            writeDiagnosticLog(context, input, lastError!!, e, diagnostics.toString())
             null
         } finally {
             wavIn.delete()
@@ -260,6 +268,7 @@ object MusicIsolationUtil {
         input: File,
         reason: String,
         cause: Throwable? = null,
+        diagnostics: String? = null,
     ) {
         val text = buildString {
             appendLine("Jeal music isolation failure")
@@ -269,7 +278,17 @@ object MusicIsolationUtil {
             appendLine("Android: ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})")
             appendLine("Device: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
             appendLine("ABIs: ${android.os.Build.SUPPORTED_ABIS.joinToString()}")
-            cause?.let { appendLine(it.stackTraceToString()) }
+            if (!diagnostics.isNullOrBlank()) {
+                appendLine()
+                appendLine("--- FFmpeg Diagnostics ---")
+                append(diagnostics)
+                if (!diagnostics.endsWith('\n')) appendLine()
+            }
+            cause?.let {
+                appendLine()
+                appendLine("--- Stack Trace ---")
+                appendLine(it.stackTraceToString())
+            }
         }
         // Next to the download if writable, otherwise app folder; both screenshot-able.
         val targets =
@@ -287,23 +306,138 @@ object MusicIsolationUtil {
         }
     }
 
-    private fun findFfmpeg(context: Context): File? {
-        // youtubedl-android ships FFmpeg as a native executable named
-        // libffmpeg.so in the app's native library dir, and/or extracted
-        // under noBackupFilesDir/youtubedl-android. Search both, then verify
-        // the candidate actually runs (it may need LD_LIBRARY_PATH for its
-        // bundled shared libraries).
-        val candidates = linkedSetOf<File>()
-        val nativeDir = context.applicationInfo.nativeLibraryDir?.let { File(it) }
-        if (nativeDir != null) {
-            candidates += File(nativeDir, "libffmpeg.so")
-            candidates += File(nativeDir, "ffmpeg")
+    private data class FfmpegEnv(
+        val nativeDir: File?,
+        val pythonDir: File,
+        val ffmpegDir: File,
+        val aria2cDir: File,
+        val ldLibraryPath: String,
+        val sslCertFile: File,
+        val pythonHome: File,
+        val tmpDir: String,
+    )
+
+    /**
+     * Mirrors youtubedl-android's own initialization and environment layout:
+     * - Binary: <nativeLibraryDir>/libffmpeg.so
+     * - Extracted shared libraries:
+     *     <noBackupFilesDir>/youtubedl-android/packages/python/usr/lib
+     *     <noBackupFilesDir>/youtubedl-android/packages/ffmpeg/usr/lib
+     *     <noBackupFilesDir>/youtubedl-android/packages/aria2c/usr/lib
+     *
+     * com.yausername.ffmpeg.FFmpeg only exposes init()/getInstance() and does not provide
+     * a direct execute() API; Seal itself only runs FFmpeg indirectly via yt-dlp.
+     * Calling init() here is @Synchronized and idempotent, so if App.onCreate's async init
+     * is still running this waits for it to finish before locating/running libffmpeg.so.
+     */
+    private fun prepareYoutubeDlFfmpegEnv(context: Context, diagnostics: StringBuilder): FfmpegEnv {
+        val appContext = context.applicationContext
+        diagnostics.appendLine("Ensuring youtubedl-android / FFmpeg initialization...")
+        try {
+            YoutubeDL.getInstance().init(appContext)
+            diagnostics.appendLine("  YoutubeDL.init: OK")
+        } catch (e: Throwable) {
+            diagnostics.appendLine("  YoutubeDL.init: FAILED (${e.javaClass.simpleName}: ${e.message})")
+            Log.w(TAG, "YoutubeDL.init failed before isolation", e)
         }
+        try {
+            FFmpeg.getInstance().init(appContext)
+            diagnostics.appendLine("  FFmpeg.init: OK")
+        } catch (e: Throwable) {
+            diagnostics.appendLine("  FFmpeg.init: FAILED (${e.javaClass.simpleName}: ${e.message})")
+            Log.w(TAG, "FFmpeg.init failed before isolation", e)
+        }
+        try {
+            Aria2c.getInstance().init(appContext)
+            diagnostics.appendLine("  Aria2c.init: OK")
+        } catch (e: Throwable) {
+            diagnostics.appendLine("  Aria2c.init: FAILED (${e.javaClass.simpleName}: ${e.message})")
+            Log.w(TAG, "Aria2c.init failed before isolation", e)
+        }
+
+        val baseDir = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
+        val packagesDir = File(baseDir, "packages")
+        val pythonDir = File(packagesDir, "python")
+        val ffmpegDir = File(packagesDir, "ffmpeg")
+        val aria2cDir = File(packagesDir, "aria2c")
+        val nativeDir = appContext.applicationInfo.nativeLibraryDir?.let { File(it) }
+
+        val pythonLibDir = File(pythonDir, "usr/lib")
+        val ffmpegLibDir = File(ffmpegDir, "usr/lib")
+        val aria2cLibDir = File(aria2cDir, "usr/lib")
+        val ldLibraryPath =
+            listOf(pythonLibDir, ffmpegLibDir, aria2cLibDir).joinToString(":") { it.absolutePath }
+
+        val sslCertFile = File(pythonDir, "usr/etc/tls/cert.pem")
+        val pythonHome = File(pythonDir, "usr")
+        val tmpDir = appContext.cacheDir.absolutePath
+
+        diagnostics.appendLine("Environment layout:")
+        diagnostics.appendLine("  nativeLibraryDir: ${nativeDir?.absolutePath} (exists=${nativeDir?.exists()})")
+        if (nativeDir != null && nativeDir.exists()) {
+            val libs = nativeDir.listFiles()?.sortedBy { it.name }
+                ?.joinToString(", ") { "${it.name}(${it.length()})" } ?: "(unreadable)"
+            diagnostics.appendLine("  nativeLibraryDir contents: $libs")
+        }
+        diagnostics.appendLine("  baseDir: ${baseDir.absolutePath} (exists=${baseDir.exists()})")
+        for ((label, dir) in listOf(
+            "python/usr/lib" to pythonLibDir,
+            "ffmpeg/usr/lib" to ffmpegLibDir,
+            "aria2c/usr/lib" to aria2cLibDir,
+        )) {
+            val count = if (dir.exists()) dir.listFiles()?.size ?: -1 else -1
+            diagnostics.appendLine("  $label: ${dir.absolutePath} (exists=${dir.exists()}, entries=$count)")
+        }
+        diagnostics.appendLine("  LD_LIBRARY_PATH: $ldLibraryPath")
+        diagnostics.appendLine("  TMPDIR: $tmpDir")
+        diagnostics.appendLine("  SSL_CERT_FILE: ${sslCertFile.absolutePath} (exists=${sslCertFile.exists()})")
+        diagnostics.appendLine("  PYTHONHOME: ${pythonHome.absolutePath} (exists=${pythonHome.exists()})")
+
+        return FfmpegEnv(
+            nativeDir = nativeDir,
+            pythonDir = pythonDir,
+            ffmpegDir = ffmpegDir,
+            aria2cDir = aria2cDir,
+            ldLibraryPath = ldLibraryPath,
+            sslCertFile = sslCertFile,
+            pythonHome = pythonHome,
+            tmpDir = tmpDir,
+        )
+    }
+
+    private fun buildFfmpegNotFoundMessage(diagnostics: StringBuilder): String {
+        val lastFail =
+            diagnostics.lineSequence()
+                .lastOrNull { it.trimStart().startsWith("-> FAILED") }
+                ?.trim()
+        return if (lastFail != null) {
+            "FFmpeg binary not runnable ($lastFail)"
+        } else {
+            "FFmpeg binary not found"
+        }
+    }
+
+    private fun findFfmpeg(
+        context: Context,
+        envInfo: FfmpegEnv,
+        diagnostics: StringBuilder,
+    ): File? {
+        // Primary path matches YoutubeDL.kt: <nativeLibraryDir>/libffmpeg.so.
+        // Fallbacks cover usr/bin/ffmpeg inside extracted packages and any other
+        // ffmpeg/libffmpeg.so under youtubedl-android/noBackupFilesDir/filesDir.
+        val candidates = linkedSetOf<File>()
+        if (envInfo.nativeDir != null) {
+            candidates += File(envInfo.nativeDir, "libffmpeg.so")
+            candidates += File(envInfo.nativeDir, "ffmpeg")
+        }
+        candidates += File(envInfo.ffmpegDir, "usr/bin/ffmpeg")
+
+        val baseDir = File(context.applicationContext.noBackupFilesDir, YoutubeDL.baseName)
         val roots =
             listOfNotNull(
-                File(context.noBackupFilesDir, "youtubedl-android"),
-                context.noBackupFilesDir,
-                context.filesDir,
+                baseDir,
+                context.applicationContext.noBackupFilesDir,
+                context.applicationContext.filesDir,
             )
         for (root in roots) {
             if (!root.exists()) continue
@@ -313,41 +447,89 @@ object MusicIsolationUtil {
                 }
             }
         }
+
+        diagnostics.appendLine("Checking ${candidates.size} FFmpeg candidate(s):")
         for (candidate in candidates) {
-            if (!candidate.exists()) continue
-            try {
-                candidate.setExecutable(true, false)
-            } catch (e: Exception) {
-                // native lib dir files are already executable
+            val exists = candidate.exists()
+            val size = if (exists) candidate.length() else -1L
+            val canExecBefore = if (exists) candidate.canExecute() else false
+            if (!exists) {
+                diagnostics.appendLine("  [MISS] ${candidate.absolutePath}")
+                continue
             }
+            if (!canExecBefore) {
+                try {
+                    candidate.setExecutable(true, false)
+                } catch (e: Exception) {
+                    // Files in nativeLibraryDir are not app-owned; ignore permission change errors.
+                }
+            }
+            val canExecAfter = candidate.canExecute()
+            diagnostics.appendLine(
+                "  [TRY]  ${candidate.absolutePath} (size=$size, canExecute=$canExecAfter)"
+            )
+            val parent = candidate.parentFile
+            val candidateEnv =
+                if (parent != null && parent != envInfo.nativeDir) {
+                    val extra = buildList {
+                        add(envInfo.ldLibraryPath)
+                        add(parent.absolutePath)
+                        parent.parentFile?.let { grandParent ->
+                            val siblingLib = File(grandParent, "lib")
+                            if (siblingLib.exists()) add(siblingLib.absolutePath)
+                        }
+                    }.distinct().joinToString(":")
+                    envInfo.copy(ldLibraryPath = extra)
+                } else {
+                    envInfo
+                }
             try {
-                runProcess(listOf(candidate.absolutePath, "-version"), context)
+                runProcess(listOf(candidate.absolutePath, "-version"), candidateEnv)
+                diagnostics.appendLine("    -> OK (selected)")
                 Log.d(TAG, "Using FFmpeg at ${candidate.absolutePath}")
                 return candidate
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                val msg = (e.message ?: e.javaClass.simpleName).replace('\n', ' ').take(400)
+                diagnostics.appendLine("    -> FAILED: ${e.javaClass.simpleName}: $msg")
                 Log.w(TAG, "FFmpeg candidate not runnable: ${candidate.absolutePath}", e)
             }
         }
         return null
     }
 
-    private fun runProcess(command: List<String>, context: Context? = null) {
+    private fun runProcess(
+        command: List<String>,
+        envInfo: FfmpegEnv,
+        workDir: File? = null,
+        diagnostics: StringBuilder? = null,
+    ) {
         val builder = ProcessBuilder(command).redirectErrorStream(true)
-        if (context != null) {
-            val libPaths =
-                listOfNotNull(
-                    File(command.first()).parent,
-                    context.applicationInfo.nativeLibraryDir,
-                    File(context.noBackupFilesDir, "youtubedl-android").absolutePath,
-                    File(context.noBackupFilesDir, "youtubedl-android/ffmpeg").absolutePath,
-                    File(context.noBackupFilesDir, "youtubedl-android/ffmpeg/lib").absolutePath,
-                ).joinToString(":")
-            builder.environment()["LD_LIBRARY_PATH"] = libPaths
+        if (workDir != null && workDir.exists()) {
+            builder.directory(workDir)
+        }
+        val env = builder.environment()
+        // Mirror YoutubeDL.execute() environment variables.
+        env["LD_LIBRARY_PATH"] = envInfo.ldLibraryPath
+        env["TMPDIR"] = envInfo.tmpDir
+        val systemPath = System.getenv("PATH")
+        val extraBin = envInfo.nativeDir?.absolutePath
+        if (extraBin != null) {
+            env["PATH"] = if (systemPath.isNullOrEmpty()) extraBin else "$systemPath:$extraBin"
+        }
+        if (envInfo.sslCertFile.exists()) {
+            env["SSL_CERT_FILE"] = envInfo.sslCertFile.absolutePath
+        }
+        if (envInfo.pythonHome.exists()) {
+            env["PYTHONHOME"] = envInfo.pythonHome.absolutePath
+            env["HOME"] = envInfo.pythonHome.absolutePath
         }
         val process = builder.start()
         val output = process.inputStream.bufferedReader().readText()
         val code = process.waitFor()
         if (code != 0) {
+            val tail = output.takeLast(1200)
+            diagnostics?.appendLine("Command failed (exit=$code): ${command.joinToString(" ")}")
+            diagnostics?.appendLine("Output tail:\n$tail")
             error("Command failed ($code): ${command.first()} ... ${output.takeLast(500)}")
         }
     }
