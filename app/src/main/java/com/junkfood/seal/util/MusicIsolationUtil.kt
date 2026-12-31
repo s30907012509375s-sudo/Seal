@@ -40,9 +40,14 @@ object MusicIsolationUtil {
         "https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/$MODEL_NAME"
     private const val MODEL_SIZE = 29_704_740L
 
-    // MDX-Net parameters (from the model metadata)
+    // MDX-Net parameters verified against TRvlvr model_data.json
+    // (UVR_MDXNET_1_9703 tail MD5: a3cd63058945e777505c01d2507daf37).
+    // Note: sherpa-onnx's embedded metadata mistakenly writes n_fft=4096
+    // (dim_f * 2), whereas the actual model was trained with n_fft=6144
+    // (3073 bins, keeping bins 0..2047 and zero-padding bins 2048..3072).
     private const val SAMPLE_RATE = 44100
-    private const val N_FFT = 4096
+    private const val N_FFT = 6144
+    private const val HALF_FFT = N_FFT / 2 // 3072
     private const val HOP = 1024
     private const val DIM_F = 2048
     private const val DIM_T = 256
@@ -52,6 +57,17 @@ object MusicIsolationUtil {
 
     private val window =
         FloatArray(N_FFT) { i -> (0.5 - 0.5 * cos(2.0 * PI * i / N_FFT)).toFloat() }
+
+    private val olaEnvelope =
+        FloatArray(CHUNK).also { env ->
+            for (t in 0 until DIM_T) {
+                val start = t * HOP - HALF_FFT
+                for (i in 0 until N_FFT) {
+                    val idx = start + i
+                    if (idx in 0 until CHUNK) env[idx] += window[i] * window[i]
+                }
+            }
+        }
 
     /**
      * Produces a speech-only copy of [inputPath] next to the original file.
@@ -550,15 +566,15 @@ object MusicIsolationUtil {
                 setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 6))
             }
         env.createSession(model.absolutePath, sessionOptions).use { session ->
+            val fft = Fft6144()
             val inputBuffer = FloatArray(4 * DIM_F * DIM_T)
             var carry = FloatArray(2 * OVERLAP)
-            var carryWeight = FloatArray(OVERLAP)
             var pos = 0L
             var first = true
             while (pos < totalSamples) {
                 val isLast = pos + CHUNK >= totalSamples
                 val segment = reader.readStereo(pos, CHUNK) // [2][CHUNK], zero padded
-                fillModelInput(segment, inputBuffer)
+                fillModelInput(segment, inputBuffer, fft)
                 val shape = longArrayOf(1, 4, DIM_F.toLong(), DIM_T.toLong())
                 val output =
                     OnnxTensor.createTensor(env, FloatBuffer.wrap(inputBuffer), shape).use { tensor
@@ -569,7 +585,7 @@ object MusicIsolationUtil {
                             array[0]
                         }
                     }
-                val vocals = inverseStft(output) // [2][CHUNK]
+                val vocals = inverseStft(output, fft) // [2][CHUNK]
                 // Cross-fade overlap with the previous chunk's tail.
                 for (ch in 0..1) {
                     for (i in 0 until OVERLAP) {
@@ -582,16 +598,16 @@ object MusicIsolationUtil {
                         }
                     }
                 }
-                val emit = min(STEP.toLong(), totalSamples - pos).toInt()
+                val emit =
+                    if (isLast) (totalSamples - pos).coerceAtMost(CHUNK.toLong()).toInt()
+                    else min(STEP.toLong(), totalSamples - pos).toInt()
                 writer.writeStereo(vocals, emit)
-                if (!isLast) {
-                    val newCarry = FloatArray(2 * OVERLAP)
-                    for (ch in 0..1) {
-                        System.arraycopy(vocals[ch], STEP, newCarry, ch * OVERLAP, OVERLAP)
-                    }
-                    carry = newCarry
-                    carryWeight = FloatArray(OVERLAP)
+                if (isLast) break
+                val newCarry = FloatArray(2 * OVERLAP)
+                for (ch in 0..1) {
+                    System.arraycopy(vocals[ch], STEP, newCarry, ch * OVERLAP, OVERLAP)
                 }
+                carry = newCarry
                 first = false
                 pos += STEP
                 onProgress(((pos * 100) / totalSamples.coerceAtLeast(1)).toInt().coerceIn(0, 100))
@@ -602,39 +618,32 @@ object MusicIsolationUtil {
     }
 
     /** STFT of a stereo chunk into the model input layout [4][DIM_F][DIM_T]. */
-    private fun fillModelInput(segment: Array<FloatArray>, input: FloatArray) {
+    private fun fillModelInput(segment: Array<FloatArray>, input: FloatArray, fft: Fft6144) {
         val re = FloatArray(N_FFT)
         val im = FloatArray(N_FFT)
         for (ch in 0..1) {
             for (t in 0 until DIM_T) {
-                val start = t * HOP - N_FFT / 2
+                val start = t * HOP - HALF_FFT
                 for (i in 0 until N_FFT) {
                     val idx = reflectIndex(start + i, CHUNK)
                     re[i] = segment[ch][idx] * window[i]
                     im[i] = 0f
                 }
-                fft(re, im, inverse = false)
+                fft.compute(re, im, inverse = false)
                 val realBase = (ch * 2) * DIM_F * DIM_T
                 val imagBase = (ch * 2 + 1) * DIM_F * DIM_T
+                // Zero out bins 0..2 matching official UVR5 MDX-Net inference.
                 for (f in 0 until DIM_F) {
-                    input[realBase + f * DIM_T + t] = re[f]
-                    input[imagBase + f * DIM_T + t] = im[f]
+                    input[realBase + f * DIM_T + t] = if (f < 3) 0f else re[f]
+                    input[imagBase + f * DIM_T + t] = if (f < 3) 0f else im[f]
                 }
             }
         }
     }
 
     /** Inverse STFT of the model output [4][DIM_F][DIM_T] back to a stereo chunk. */
-    private fun inverseStft(output: Array<Array<FloatArray>>): Array<FloatArray> {
+    private fun inverseStft(output: Array<Array<FloatArray>>, fft: Fft6144): Array<FloatArray> {
         val result = Array(2) { FloatArray(CHUNK) }
-        val envelope = FloatArray(CHUNK)
-        for (t in 0 until DIM_T) {
-            val start = t * HOP - N_FFT / 2
-            for (i in 0 until N_FFT) {
-                val idx = start + i
-                if (idx in 0 until CHUNK) envelope[idx] += window[i] * window[i]
-            }
-        }
         val re = FloatArray(N_FFT)
         val im = FloatArray(N_FFT)
         for (ch in 0..1) {
@@ -645,13 +654,13 @@ object MusicIsolationUtil {
                     re[f] = output[ch * 2][f][t]
                     im[f] = output[ch * 2 + 1][f][t]
                 }
-                // Hermitian symmetry for a real signal; Nyquist bin stays zero.
-                for (f in 1 until N_FFT / 2) {
+                // Bins DIM_F..HALF_FFT stay zero (freq_pad); mirror 1..DIM_F-1 for a real signal.
+                for (f in 1 until DIM_F) {
                     re[N_FFT - f] = re[f]
                     im[N_FFT - f] = -im[f]
                 }
-                fft(re, im, inverse = true)
-                val start = t * HOP - N_FFT / 2
+                fft.compute(re, im, inverse = true)
+                val start = t * HOP - HALF_FFT
                 for (i in 0 until N_FFT) {
                     val idx = start + i
                     if (idx in 0 until CHUNK) {
@@ -660,7 +669,8 @@ object MusicIsolationUtil {
                 }
             }
             for (i in 0 until CHUNK) {
-                if (envelope[i] > 1e-10f) result[ch][i] /= envelope[i]
+                val e = olaEnvelope[i]
+                if (e > 1e-10f) result[ch][i] /= e
             }
         }
         return result
@@ -674,56 +684,136 @@ object MusicIsolationUtil {
         return i
     }
 
-    /** Iterative radix-2 FFT. Inverse includes 1/N scaling. */
-    private fun fft(re: FloatArray, im: FloatArray, inverse: Boolean) {
-        val n = re.size
-        var j = 0
-        for (i in 1 until n) {
-            var bit = n shr 1
-            while (j and bit != 0) {
-                j = j xor bit
-                bit = bit shr 1
-            }
-            j = j or bit
-            if (i < j) {
-                var tmp = re[i]
-                re[i] = re[j]
-                re[j] = tmp
-                tmp = im[i]
-                im[i] = im[j]
-                im[j] = tmp
-            }
-        }
-        var len = 2
-        while (len <= n) {
-            val angle = (if (inverse) 2.0 else -2.0) * PI / len
-            val wRe = cos(angle).toFloat()
-            val wIm = sin(angle).toFloat()
-            var i = 0
-            while (i < n) {
-                var curRe = 1f
-                var curIm = 0f
-                for (k in 0 until len / 2) {
-                    val uRe = re[i + k]
-                    val uIm = im[i + k]
-                    val vRe = re[i + k + len / 2] * curRe - im[i + k + len / 2] * curIm
-                    val vIm = re[i + k + len / 2] * curIm + im[i + k + len / 2] * curRe
-                    re[i + k] = uRe + vRe
-                    im[i + k] = uIm + vIm
-                    re[i + k + len / 2] = uRe - vRe
-                    im[i + k + len / 2] = uIm - vIm
-                    val nextRe = curRe * wRe - curIm * wIm
-                    curIm = curRe * wIm + curIm * wRe
-                    curRe = nextRe
+    /**
+     * Mixed-radix Cooley-Tukey FFT for N = 6144 = 3 * 2048 (matching UVR_MDXNET_1_9703).
+     * Splits the input into three length-2048 radix-2 FFTs and combines with a 3-point DFT.
+     * Inverse includes 1/N scaling. Precomputes twiddle factors and reuses scratch buffers.
+     */
+    private class Fft6144 {
+        private val sub = 2048
+        private val n = 6144
+        private val sqrt3Over2 = (kotlin.math.sqrt(3.0) / 2.0).toFloat()
+
+        private val bitRev =
+            IntArray(sub).also { table ->
+                var j = 0
+                for (i in 1 until sub) {
+                    var bit = sub shr 1
+                    while (j and bit != 0) {
+                        j = j xor bit
+                        bit = bit shr 1
+                    }
+                    j = j or bit
+                    table[i] = j
                 }
-                i += len
             }
-            len = len shl 1
+
+        private val tw1Re = FloatArray(sub) { k -> cos(2.0 * PI * k / n).toFloat() }
+        private val tw1Im = FloatArray(sub) { k -> sin(2.0 * PI * k / n).toFloat() }
+        private val tw2Re = FloatArray(sub) { k -> cos(4.0 * PI * k / n).toFloat() }
+        private val tw2Im = FloatArray(sub) { k -> sin(4.0 * PI * k / n).toFloat() }
+
+        private val r0Re = FloatArray(sub)
+        private val r0Im = FloatArray(sub)
+        private val r1Re = FloatArray(sub)
+        private val r1Im = FloatArray(sub)
+        private val r2Re = FloatArray(sub)
+        private val r2Im = FloatArray(sub)
+
+        private val subStageRe = FloatArray(sub / 2)
+        private val subStageIm = FloatArray(sub / 2)
+
+        fun compute(re: FloatArray, im: FloatArray, inverse: Boolean) {
+            for (m in 0 until sub) {
+                val i0 = m * 3
+                r0Re[m] = re[i0]
+                r0Im[m] = im[i0]
+                r1Re[m] = re[i0 + 1]
+                r1Im[m] = im[i0 + 1]
+                r2Re[m] = re[i0 + 2]
+                r2Im[m] = im[i0 + 2]
+            }
+            fftRadix2(r0Re, r0Im, inverse)
+            fftRadix2(r1Re, r1Im, inverse)
+            fftRadix2(r2Re, r2Im, inverse)
+
+            val twSign = if (inverse) 1f else -1f
+            val w3Im = if (inverse) sqrt3Over2 else -sqrt3Over2
+            val invN = if (inverse) 1f / n else 1f
+            for (k in 0 until sub) {
+                val aRe = r0Re[k]
+                val aIm = r0Im[k]
+
+                val w1r = tw1Re[k]
+                val w1i = twSign * tw1Im[k]
+                val bRe = r1Re[k] * w1r - r1Im[k] * w1i
+                val bIm = r1Re[k] * w1i + r1Im[k] * w1r
+
+                val w2r = tw2Re[k]
+                val w2i = twSign * tw2Im[k]
+                val cRe = r2Re[k] * w2r - r2Im[k] * w2i
+                val cIm = r2Re[k] * w2i + r2Im[k] * w2r
+
+                val t1Re = bRe + cRe
+                val t1Im = bIm + cIm
+                val t2Re = bRe - cRe
+                val t2Im = bIm - cIm
+
+                val mRe = aRe - 0.5f * t1Re
+                val mIm = aIm - 0.5f * t1Im
+                val sRe = w3Im * t2Im
+                val sIm = w3Im * t2Re
+
+                re[k] = (aRe + t1Re) * invN
+                im[k] = (aIm + t1Im) * invN
+                re[k + sub] = (mRe - sRe) * invN
+                im[k + sub] = (mIm + sIm) * invN
+                re[k + 2 * sub] = (mRe + sRe) * invN
+                im[k + 2 * sub] = (mIm - sIm) * invN
+            }
         }
-        if (inverse) {
-            for (i in 0 until n) {
-                re[i] = re[i] / n
-                im[i] = im[i] / n
+
+        private fun fftRadix2(re: FloatArray, im: FloatArray, inverse: Boolean) {
+            for (i in 0 until sub) {
+                val j = bitRev[i]
+                if (i < j) {
+                    var tmp = re[i]
+                    re[i] = re[j]
+                    re[j] = tmp
+                    tmp = im[i]
+                    im[i] = im[j]
+                    im[j] = tmp
+                }
+            }
+            val sign = if (inverse) 2.0 else -2.0
+            var len = 2
+            while (len <= sub) {
+                val half = len shr 1
+                val step = sign * PI / len
+                for (k in 0 until half) {
+                    val a = step * k
+                    subStageRe[k] = cos(a).toFloat()
+                    subStageIm[k] = sin(a).toFloat()
+                }
+                var i = 0
+                while (i < sub) {
+                    for (k in 0 until half) {
+                        val wr = subStageRe[k]
+                        val wi = subStageIm[k]
+                        val idx1 = i + k
+                        val idx2 = idx1 + half
+                        val uRe = re[idx1]
+                        val uIm = im[idx1]
+                        val vRe = re[idx2] * wr - im[idx2] * wi
+                        val vIm = re[idx2] * wi + im[idx2] * wr
+                        re[idx1] = uRe + vRe
+                        im[idx1] = uIm + vIm
+                        re[idx2] = uRe - vRe
+                        im[idx2] = uIm - vIm
+                    }
+                    i += len
+                }
+                len = len shl 1
             }
         }
     }

@@ -400,7 +400,10 @@ object DownloadUtil {
             7 -> "+res"
             else -> ""
         }
-        return@run connectWithDelimiter(format, res, delimiter = ",")
+        // Put resolution BEFORE codec/protocol/container so yt-dlp honors the
+        // selected quality (e.g. lowest quality / 360p) first instead of
+        // letting proto/vcodec/ext override it with a higher-resolution stream.
+        return@run connectWithDelimiter(res, format, delimiter = ",")
     }
 
     private fun YoutubeDLRequest.applyFormatSorter(
