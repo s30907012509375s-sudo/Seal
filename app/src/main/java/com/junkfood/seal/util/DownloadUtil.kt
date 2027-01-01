@@ -148,9 +148,6 @@ object DownloadUtil {
                 }
                 if (extractAudio) {
                     addOption("-x")
-                } else if (!formatSorting) {
-                    videoFormatFilter(videoResolution, videoFormat == FORMAT_COMPATIBILITY)
-                        ?.let { addOption("-f", it) }
                 }
                 applyFormatSorter(this@with, toFormatSorter())
                 if (cookies) {
@@ -327,10 +324,6 @@ object DownloadUtil {
                     addOption("--audio-multistreams")
                 }
             } else {
-                if (!formatSorting) {
-                    videoFormatFilter(videoResolution, videoFormat == FORMAT_COMPATIBILITY)
-                        ?.let { addOption("-f", it) }
-                }
                 applyFormatSorter(this, toFormatSorter())
             }
             if (downloadSubtitle) {
@@ -369,31 +362,6 @@ object DownloadUtil {
     }
 
 
-    private fun videoFormatFilter(videoResolution: Int, preferH264: Boolean): String? =
-        if (preferH264) {
-            when (videoResolution) {
-                1 -> "bv*[height<=2160][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=2160][vcodec^=avc1]+ba/bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b"
-                2 -> "bv*[height<=1440][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=1440][vcodec^=avc1]+ba/bv*[height<=1440]+ba/b[height<=1440]/bv*+ba/b"
-                3 -> "bv*[height<=1080][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=1080][vcodec^=avc1]+ba/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
-                4 -> "bv*[height<=720][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=720][vcodec^=avc1]+ba/bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
-                5 -> "bv*[height<=480][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=480][vcodec^=avc1]+ba/bv*[height<=480]+ba/b[height<=480]/wv*+wa/w"
-                6 -> "bv*[height<=360][vcodec^=avc1]+ba[acodec^=mp4a]/bv*[height<=360][vcodec^=avc1]+ba/bv*[height<=360]+ba/b[height<=360]/wv*+wa/w"
-                7 -> "wv*[vcodec^=avc1]+wa[acodec^=mp4a]/wv*+wa/w"
-                else -> "bv*[vcodec^=avc1]+ba[acodec^=mp4a]/bv*[vcodec^=avc1]+ba/bv*+ba/b"
-            }
-        } else {
-            when (videoResolution) {
-                1 -> "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b"
-                2 -> "bv*[height<=1440]+ba/b[height<=1440]/bv*+ba/b"
-                3 -> "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"
-                4 -> "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b"
-                5 -> "bv*[height<=480]+ba/b[height<=480]/wv*+wa/w"
-                6 -> "bv*[height<=360]+ba/b[height<=360]/wv*+wa/w"
-                7 -> "wv*+wa/w"
-                else -> null
-            }
-        }
-
     @CheckResult
     private fun DownloadPreferences.toAudioFormatSorter(): String = this.run {
         val format = when (audioFormat) {
@@ -413,7 +381,7 @@ object DownloadUtil {
     @CheckResult
     private fun DownloadPreferences.toVideoFormatSorter(): String = this.run {
         val format = when (videoFormat) {
-            FORMAT_COMPATIBILITY -> "proto,vcodec:h264,ext"
+            FORMAT_COMPATIBILITY -> "vcodec:h264,ext,proto"
             FORMAT_QUALITY -> if (supportAv1HardwareDecoding) {
                 "vcodec:av01"
             } else {
@@ -429,7 +397,7 @@ object DownloadUtil {
             4 -> "res:720"
             5 -> "res:480"
             6 -> "res:360"
-            7 -> "+res"
+            7 -> "+res,+size,+br,+fps"
             else -> ""
         }
         // Put resolution BEFORE codec/protocol/container so yt-dlp honors the
