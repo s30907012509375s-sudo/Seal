@@ -71,7 +71,7 @@ def _ensure_model(model_path: Path) -> bool:
     image=image,
     cpu=8.0,
     memory=4096,
-    scaledown_window=180,
+    scaledown_window=45,
     timeout=300,
     volumes={MODEL_DIR: model_volume},
     secrets=[modal.Secret.from_name("jeal-secret")],
