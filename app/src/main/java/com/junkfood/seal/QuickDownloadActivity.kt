@@ -112,7 +112,10 @@ class QuickDownloadActivity : ComponentActivity() {
             }
         }
         if (sharedMediaUri != null) {
-            Downloader.isolateLocalMedia(sharedMediaUri!!)
+            val uri = sharedMediaUri!!
+            sharedMediaUri = null
+            val pfd = runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            Downloader.isolateLocalMedia(uri = uri, pfd = pfd, showInAppProgress = false)
             finish()
             return
         }
@@ -164,6 +167,14 @@ class QuickDownloadActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent?) {
         intent?.let { handleShareIntent(it) }
+        if (sharedMediaUri != null) {
+            val uri = sharedMediaUri!!
+            sharedMediaUri = null
+            val pfd = runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            Downloader.isolateLocalMedia(uri = uri, pfd = pfd, showInAppProgress = false)
+            finish()
+            return
+        }
         super.onNewIntent(intent)
     }
 }

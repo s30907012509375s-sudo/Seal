@@ -2,6 +2,7 @@ package com.junkfood.seal
 
 import android.app.PendingIntent
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
 import android.webkit.MimeTypeMap
@@ -743,8 +744,13 @@ object Downloader {
             )
         }
 
-    fun isolateLocalMedia(uri: Uri) {
+    fun isolateLocalMedia(
+        uri: Uri,
+        pfd: ParcelFileDescriptor? = null,
+        showInAppProgress: Boolean = false,
+    ) {
         applicationScope.launch(Dispatchers.IO) {
+            mutableQuickDownloadCount.update { it + 1 }
             val resolver = context.contentResolver
             val mimeType = resolver.getType(uri)
             val displayName =
@@ -771,10 +777,24 @@ object Downloader {
             val tempDir = File(context.cacheDir, "music_isolation_in").apply { mkdirs() }
             val tempFile = File(tempDir, "shared_${System.currentTimeMillis()}.$ext")
             val notificationId = uri.toString().hashCode()
+            val trackInApp = showInAppProgress && downloaderState.value is State.Idle
+            if (trackInApp) {
+                updateState(State.DownloadingVideo)
+                mutableTaskState.update {
+                    DownloadTaskItem(
+                        title = title,
+                        uploader = context.getString(R.string.music_isolation),
+                        progress = 0f,
+                        progressText = context.getString(R.string.music_isolation),
+                        taskId = "local_$notificationId",
+                    )
+                }
+            }
             try {
                 ToastUtil.makeToastSuspend("${context.getString(R.string.music_isolation)}: $title")
-                val inputStream = resolver.openInputStream(uri)
-                    ?: error("Unable to open shared media file")
+                val inputStream =
+                    if (pfd != null) ParcelFileDescriptor.AutoCloseInputStream(pfd)
+                    else resolver.openInputStream(uri) ?: error("Unable to open shared media file")
                 inputStream.use { input ->
                     tempFile.outputStream().use { output -> input.copyTo(output) }
                 }
@@ -786,6 +806,11 @@ object Downloader {
                         displayBaseName = baseName,
                         deleteOriginalOnSuccess = false,
                     ) { percent, stage ->
+                        if (trackInApp) {
+                            mutableTaskState.update {
+                                it.copy(progress = percent.toFloat(), progressText = stage)
+                            }
+                        }
                         NotificationUtil.notifyProgress(
                             notificationId = notificationId,
                             progress = percent,
@@ -794,6 +819,16 @@ object Downloader {
                         )
                     }
                 if (isolatedPath != null) {
+                    if (trackInApp) {
+                        downloadResultTemp = Result.success(listOf(isolatedPath))
+                        mutableTaskState.update {
+                            it.copy(
+                                progress = 100f,
+                                progressText = context.getString(R.string.download_finish_notification),
+                            )
+                        }
+                        finishProcessing()
+                    }
                     DatabaseUtil.insertInfo(
                         DownloadedVideoInfo(
                             id = 0,
@@ -819,6 +854,10 @@ object Downloader {
                         )
                     }
                 } else {
+                    if (trackInApp) {
+                        clearProgressState(isFinished = false)
+                        updateState(State.Idle)
+                    }
                     NotificationUtil.cancelNotification(notificationId)
                     val reason = MusicIsolationUtil.lastError
                     ToastUtil.makeToastSuspend(
@@ -828,13 +867,19 @@ object Downloader {
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "Local media isolation failed", e)
+                if (trackInApp) {
+                    clearProgressState(isFinished = false)
+                    updateState(State.Idle)
+                }
                 NotificationUtil.cancelNotification(notificationId)
                 ToastUtil.makeToastSuspend(
                     context.getString(R.string.music_isolation_failed) +
                         "\n${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
                 )
             } finally {
+                runCatching { pfd?.close() }
                 tempFile.delete()
+                mutableQuickDownloadCount.update { (it - 1).coerceAtLeast(0) }
             }
         }
     }

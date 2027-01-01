@@ -2,6 +2,8 @@ package com.junkfood.seal.ui.page.download
 
 import android.Manifest
 import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.outlined.Cancel
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.Error
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.MusicOff
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Subscriptions
 import androidx.compose.material.icons.outlined.Terminal
@@ -75,6 +78,7 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -153,7 +157,18 @@ fun DownloadPage(
     } else null
 
     val clipboardManager = LocalClipboardManager.current
+    val localContext = LocalContext.current
     val keyboardController = LocalSoftwareKeyboardController.current
+    val localMediaPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val pfd = runCatching {
+                localContext.contentResolver.openFileDescriptor(uri, "r")
+            }.getOrNull()
+            Downloader.isolateLocalMedia(uri = uri, pfd = pfd, showInAppProgress = true)
+        }
+    }
     val useDialog = LocalWindowWidthState.current != WindowWidthSizeClass.Compact
     val view = LocalView.current
     var showDownloadDialog by rememberSaveable { mutableStateOf(false) }
@@ -279,7 +294,8 @@ fun DownloadPage(
                 Downloader.cancelDownload()
             },
             onVideoCardClicked = { Downloader.openDownloadResult() },
-            onUrlChanged = { url -> downloadViewModel.updateUrl(url) }) {}
+            onUrlChanged = { url -> downloadViewModel.updateUrl(url) },
+            onPickLocalMedia = { localMediaPicker.launch(arrayOf("video/*", "audio/*")) }) {}
 
 
         DownloadSettingDialog(useDialog = useDialog,
@@ -315,6 +331,7 @@ fun DownloadPageImpl(
     cancelCallback: () -> Unit = {},
     onVideoCardClicked: () -> Unit = {},
     onUrlChanged: (String) -> Unit = {},
+    onPickLocalMedia: () -> Unit = {},
     isPreview: Boolean = false,
     content: @Composable () -> Unit
 ) {
@@ -348,6 +365,28 @@ fun DownloadPageImpl(
             }
 
         }, actions = {
+            TooltipBox(
+                state = rememberTooltipState(),
+                positionProvider = TooltipDefaults.rememberPlainTooltipPositionProvider(),
+                tooltip = {
+                    PlainTooltip {
+                        Text(text = stringResource(id = R.string.isolate_local_file))
+                    }
+                }
+            ) {
+                IconButton(
+                    onClick = {
+                        view.slightHapticFeedback()
+                        onPickLocalMedia()
+                    },
+                    modifier = Modifier
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.MusicOff,
+                        contentDescription = stringResource(id = R.string.isolate_local_file)
+                    )
+                }
+            }
             BadgedBox(badge = {
                 if (processCount > 0)
                     Badge(

@@ -1,6 +1,7 @@
 package com.junkfood.seal
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -88,6 +89,21 @@ class MainActivity : AppCompatActivity() {
             }
 
             Intent.ACTION_SEND -> {
+                if (intent.type?.startsWith("video/") == true || intent.type?.startsWith("audio/") == true) {
+                    val uri =
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                        }
+                    if (uri != null) {
+                        intent.removeExtra(Intent.EXTRA_STREAM)
+                        val pfd = runCatching { contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                        Downloader.isolateLocalMedia(uri = uri, pfd = pfd, showInAppProgress = true)
+                        return
+                    }
+                }
                 intent.getStringExtra(Intent.EXTRA_TEXT)
                     ?.let { sharedContent ->
                         intent.removeExtra(Intent.EXTRA_TEXT)

@@ -168,6 +168,7 @@
     <string name="music_isolation">عزل الموسيقى</string>
     <string name="music_isolation_desc">بعد التحميل يتم إنشاء نسخة بالكلام فقط مع إزالة الموسيقى والضوضاء، والمعالجة تتم على الجهاز نفسه. أول مرة يتم تحميل نموذج بحجم 30 ميجا تقريباً مرة واحدة. يتم الاحتفاظ بالملف الأصلي.</string>
     <string name="music_isolation_failed">فشل عزل الموسيقى، تم الاحتفاظ بالتحميل الأصلي</string>
+    <string name="isolate_local_file">عزل الموسيقى من ملف على الجهاز</string>
     <string name="sponsorblock_categories_desc">حدد فئات الSponsorBlock المراد إزالتها او تعليمها في ملف الفيديو</string>
     <string name="sponsorblock_categories">تصنيفات الSponsorBlock</string>
     <string name="app_up_to_date">انت على احدث اصدار</string>
