@@ -1,7 +1,10 @@
 package com.junkfood.seal
 
 import android.app.PendingIntent
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.annotation.CheckResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateMapOf
@@ -13,7 +16,9 @@ import com.junkfood.seal.App.Companion.context
 import com.junkfood.seal.App.Companion.startService
 import com.junkfood.seal.App.Companion.stopService
 import com.junkfood.seal.database.objects.CommandTemplate
+import com.junkfood.seal.database.objects.DownloadedVideoInfo
 import com.junkfood.seal.util.COMMAND_DIRECTORY
+import com.junkfood.seal.util.DatabaseUtil
 import com.junkfood.seal.util.DownloadUtil
 import com.junkfood.seal.util.Entries
 import com.junkfood.seal.util.FileUtil
@@ -36,6 +41,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.concurrent.CancellationException
 import kotlin.math.roundToInt
 
@@ -378,6 +384,7 @@ object Downloader {
                                     )
                                 }
                             if (isolatedPath != null) {
+                                DatabaseUtil.updateVideoPath(completedPath, isolatedPath)
                                 completedPath = isolatedPath
                             } else {
                                 val reason = MusicIsolationUtil.lastError
@@ -573,6 +580,7 @@ object Downloader {
                     )
                 }
                 if (isolatedPath != null) {
+                    DatabaseUtil.updateVideoPath(completedPath, isolatedPath)
                     completedPath = isolatedPath
                 } else {
                     val reason = MusicIsolationUtil.lastError
@@ -734,6 +742,102 @@ object Downloader {
                 url
             )
         }
+
+    fun isolateLocalMedia(uri: Uri) {
+        applicationScope.launch(Dispatchers.IO) {
+            val resolver = context.contentResolver
+            val mimeType = resolver.getType(uri)
+            val displayName =
+                runCatching {
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) cursor.getString(0) else null
+                    }
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: "media_${System.currentTimeMillis()}"
+            val nameExt = displayName.substringAfterLast('.', "").lowercase()
+            val mimeExt = mimeType?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }?.lowercase()
+            val ext =
+                when {
+                    nameExt.isNotBlank() && nameExt.length <= 5 -> nameExt
+                    !mimeExt.isNullOrBlank() -> mimeExt
+                    mimeType?.startsWith("audio/") == true -> "m4a"
+                    else -> "mp4"
+                }
+            val rawBase = displayName.substringBeforeLast('.')
+            val baseName = rawBase.replace(Regex("""[/\\:*?"<>|]"""), "_").trim().ifBlank {
+                "media_${System.currentTimeMillis()}"
+            }
+            val title = baseName
+            val tempDir = File(context.cacheDir, "music_isolation_in").apply { mkdirs() }
+            val tempFile = File(tempDir, "shared_${System.currentTimeMillis()}.$ext")
+            val notificationId = uri.toString().hashCode()
+            try {
+                ToastUtil.makeToastSuspend("${context.getString(R.string.music_isolation)}: $title")
+                val inputStream = resolver.openInputStream(uri)
+                    ?: error("Unable to open shared media file")
+                inputStream.use { input ->
+                    tempFile.outputStream().use { output -> input.copyTo(output) }
+                }
+                val isolatedPath =
+                    MusicIsolationUtil.isolateMusic(
+                        context = context,
+                        inputPath = tempFile.absolutePath,
+                        outputDir = FileUtil.getExternalDownloadDirectory(),
+                        displayBaseName = baseName,
+                        deleteOriginalOnSuccess = false,
+                    ) { percent, stage ->
+                        NotificationUtil.notifyProgress(
+                            notificationId = notificationId,
+                            progress = percent,
+                            text = stage,
+                            title = title,
+                        )
+                    }
+                if (isolatedPath != null) {
+                    DatabaseUtil.insertInfo(
+                        DownloadedVideoInfo(
+                            id = 0,
+                            videoTitle = title,
+                            videoAuthor = "Local",
+                            videoUrl = "",
+                            thumbnailUrl = "",
+                            videoPath = isolatedPath,
+                            extractor = "Local",
+                        )
+                    )
+                    FileUtil.createIntentForOpeningFile(isolatedPath).run {
+                        NotificationUtil.finishNotification(
+                            notificationId,
+                            title = title,
+                            text = context.getString(R.string.download_finish_notification),
+                            intent = if (this != null) PendingIntent.getActivity(
+                                context,
+                                0,
+                                this,
+                                PendingIntent.FLAG_IMMUTABLE,
+                            ) else null,
+                        )
+                    }
+                } else {
+                    NotificationUtil.cancelNotification(notificationId)
+                    val reason = MusicIsolationUtil.lastError
+                    ToastUtil.makeToastSuspend(
+                        context.getString(R.string.music_isolation_failed) +
+                            (reason?.let { "\n$it" } ?: "")
+                    )
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Local media isolation failed", e)
+                NotificationUtil.cancelNotification(notificationId)
+                ToastUtil.makeToastSuspend(
+                    context.getString(R.string.music_isolation_failed) +
+                        "\n${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
+                )
+            } finally {
+                tempFile.delete()
+            }
+        }
+    }
 
     fun openDownloadResult() {
         if (taskState.value.progress == 100f) FileUtil.openFileFromResult(downloadResultTemp)

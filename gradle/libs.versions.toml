@@ -155,8 +155,7 @@ androidxCompose = ["androidx-compose-ui",
 ]
 
 youtubedlAndroid = ["youtubedl-android-library",
-    "youtubedl-android-ffmpeg",
-    "youtubedl-android-aria2c"]
+    "youtubedl-android-ffmpeg"]
 
 core = ["androidx-activity-compose",
     "androidx-splashscreen",

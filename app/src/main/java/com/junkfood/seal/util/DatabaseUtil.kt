@@ -27,6 +27,12 @@ object DatabaseUtil {
         }
     }
 
+    fun updateVideoPath(oldPath: String, newPath: String) {
+        applicationScope.launch(Dispatchers.IO) {
+            dao.updateVideoPath(oldPath, newPath)
+        }
+    }
+
     init {
         applicationScope.launch {
             getTemplateFlow().collect {

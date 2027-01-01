@@ -13,9 +13,9 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
-import com.yausername.aria2c.Aria2c
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import java.util.concurrent.Executors
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -81,6 +81,9 @@ object MusicIsolationUtil {
     fun isolateMusic(
         context: Context,
         inputPath: String,
+        outputDir: File? = null,
+        displayBaseName: String? = null,
+        deleteOriginalOnSuccess: Boolean = true,
         onProgress: (Int, String) -> Unit,
     ): String? {
         lastError = null
@@ -120,56 +123,138 @@ object MusicIsolationUtil {
                 diagnostics,
             )
             separate(model, wavIn, wavOut) { p ->
-                onProgress(15 + (p * 0.75f).toInt(), "Isolating music")
+                onProgress(15 + (p * 0.72f).toInt(), "Isolating music")
             }
-            onProgress(92, "Saving voice-only file")
-            val output = outputFileFor(input)
+            onProgress(89, "Saving voice-only file")
+            val output = outputFileFor(input, outputDir, displayBaseName)
             // Mux into cache first: writing directly next to the download can
             // fail under scoped storage even when the download itself worked.
             val muxed = File(workDir, "voice_output.${output.extension}")
             val videoExts = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp", "ts")
             val isVideo = input.extension.lowercase() in videoExts
-            val command =
+            val canCopyVideo =
                 if (isVideo) {
-                    listOf(
-                        ffmpeg.absolutePath,
-                        "-y",
-                        "-i",
-                        input.absolutePath,
-                        "-i",
-                        wavOut.absolutePath,
-                        "-map",
-                        "0:v:0",
-                        "-map",
-                        "1:a:0",
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "160k",
-                        "-shortest",
-                        muxed.absolutePath,
-                    )
+                    val (codec, pixFmt) = probeVideoStream(ffmpeg, input, envInfo, workDir, diagnostics)
+                    val copyable = codec == "h264" && (pixFmt == null || pixFmt == "yuv420p" || pixFmt == "yuvj420p")
+                    if (!copyable) {
+                        onProgress(90, "Converting video for compatibility")
+                    }
+                    copyable
                 } else {
-                    listOf(
-                        ffmpeg.absolutePath,
-                        "-y",
-                        "-i",
-                        wavOut.absolutePath,
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "160k",
-                        muxed.absolutePath,
-                    )
+                    false
                 }
-            runProcess(command, envInfo, workDir, diagnostics)
+
+            fun buildMuxCommand(useLoudnorm: Boolean, forceCopyVideo: Boolean = canCopyVideo): List<String> {
+                val audioArgs = buildList {
+                    if (useLoudnorm) {
+                        add("-af")
+                        add("loudnorm=I=-16:TP=-1.5:LRA=11")
+                    }
+                    add("-c:a")
+                    add("aac")
+                    add("-b:a")
+                    add("160k")
+                    add("-ar")
+                    add("44100")
+                    add("-ac")
+                    add("2")
+                }
+                return when {
+                    isVideo && forceCopyVideo -> buildList {
+                        add(ffmpeg.absolutePath)
+                        add("-y")
+                        add("-fflags")
+                        add("+genpts")
+                        add("-i")
+                        add(input.absolutePath)
+                        add("-i")
+                        add(wavOut.absolutePath)
+                        add("-map")
+                        add("0:v:0")
+                        add("-map")
+                        add("1:a:0")
+                        add("-c:v")
+                        add("copy")
+                        addAll(audioArgs)
+                        add("-movflags")
+                        add("+faststart")
+                        add("-shortest")
+                        add(muxed.absolutePath)
+                    }
+                    isVideo -> buildList {
+                        add(ffmpeg.absolutePath)
+                        add("-y")
+                        add("-i")
+                        add(input.absolutePath)
+                        add("-i")
+                        add(wavOut.absolutePath)
+                        add("-map")
+                        add("0:v:0")
+                        add("-map")
+                        add("1:a:0")
+                        add("-c:v")
+                        add("libx264")
+                        add("-preset")
+                        add("veryfast")
+                        add("-crf")
+                        add("23")
+                        add("-pix_fmt")
+                        add("yuv420p")
+                        add("-profile:v")
+                        add("high")
+                        add("-level:v")
+                        add("4.1")
+                        addAll(audioArgs)
+                        add("-movflags")
+                        add("+faststart")
+                        add("-shortest")
+                        add(muxed.absolutePath)
+                    }
+                    else -> buildList {
+                        add(ffmpeg.absolutePath)
+                        add("-y")
+                        add("-i")
+                        add(wavOut.absolutePath)
+                        addAll(audioArgs)
+                        add("-movflags")
+                        add("+faststart")
+                        add(muxed.absolutePath)
+                    }
+                }
+            }
+
+            try {
+                runProcess(buildMuxCommand(useLoudnorm = true), envInfo, workDir, diagnostics)
+            } catch (e: Throwable) {
+                diagnostics.appendLine("Mux with loudnorm failed (${e.message}), retrying without loudnorm")
+                Log.w(TAG, "Mux with loudnorm failed, retrying without loudnorm", e)
+                try {
+                    runProcess(buildMuxCommand(useLoudnorm = false), envInfo, workDir, diagnostics)
+                } catch (e2: Throwable) {
+                    if (isVideo && !canCopyVideo) {
+                        diagnostics.appendLine("libx264 mux failed (${e2.message}), falling back to stream copy")
+                        Log.w(TAG, "libx264 mux failed, falling back to stream copy", e2)
+                        runProcess(
+                            buildMuxCommand(useLoudnorm = false, forceCopyVideo = true),
+                            envInfo,
+                            workDir,
+                            diagnostics,
+                        )
+                    } else {
+                        throw e2
+                    }
+                }
+            }
             if (!muxed.exists() || muxed.length() == 0L) error("Output file was not created")
             val saved = copyToDestination(context, muxed, output)
             muxed.delete()
             val deletedOriginal =
-                if (saved.exists() && saved.length() > 0L && saved.canonicalPath != input.canonicalPath) {
+                if (
+                    deleteOriginalOnSuccess &&
+                    saved.exists() &&
+                    saved.length() > 0L &&
+                    saved.canonicalPath != input.canonicalPath
+                ) {
                     runCatching { input.delete() }.getOrDefault(false)
                 } else {
                     false
@@ -196,18 +281,19 @@ object MusicIsolationUtil {
         }
     }
 
-    private fun outputFileFor(input: File): File {
-        val ext =
-            when (input.extension.lowercase()) {
-                "webm" -> "mkv"
-                "mp4", "mkv", "mov", "m4v" -> input.extension.lowercase()
-                "avi", "3gp", "ts" -> "mp4"
-                else -> "m4a"
-            }
-        var candidate = File(input.parentFile, "${input.nameWithoutExtension}_voice.$ext")
+    private fun outputFileFor(
+        input: File,
+        outputDir: File? = null,
+        displayBaseName: String? = null,
+    ): File {
+        val videoExts = setOf("mp4", "mkv", "webm", "mov", "avi", "m4v", "3gp", "ts")
+        val ext = if (input.extension.lowercase() in videoExts) "mp4" else "m4a"
+        val targetDir = (outputDir ?: input.parentFile)?.apply { mkdirs() }
+        val rawBase = displayBaseName?.takeIf { it.isNotBlank() } ?: input.nameWithoutExtension
+        var candidate = File(targetDir, "${rawBase}_voice.$ext")
         var index = 1
         while (candidate.exists()) {
-            candidate = File(input.parentFile, "${input.nameWithoutExtension}_voice ($index).$ext")
+            candidate = File(targetDir, "${rawBase}_voice ($index).$ext")
             index++
         }
         return candidate
@@ -348,7 +434,6 @@ object MusicIsolationUtil {
         val nativeDir: File?,
         val pythonDir: File,
         val ffmpegDir: File,
-        val aria2cDir: File,
         val ldLibraryPath: String,
         val sslCertFile: File,
         val pythonHome: File,
@@ -361,7 +446,6 @@ object MusicIsolationUtil {
      * - Extracted shared libraries:
      *     <noBackupFilesDir>/youtubedl-android/packages/python/usr/lib
      *     <noBackupFilesDir>/youtubedl-android/packages/ffmpeg/usr/lib
-     *     <noBackupFilesDir>/youtubedl-android/packages/aria2c/usr/lib
      *
      * com.yausername.ffmpeg.FFmpeg only exposes init()/getInstance() and does not provide
      * a direct execute() API; Seal itself only runs FFmpeg indirectly via yt-dlp.
@@ -385,26 +469,17 @@ object MusicIsolationUtil {
             diagnostics.appendLine("  FFmpeg.init: FAILED (${e.javaClass.simpleName}: ${e.message})")
             Log.w(TAG, "FFmpeg.init failed before isolation", e)
         }
-        try {
-            Aria2c.getInstance().init(appContext)
-            diagnostics.appendLine("  Aria2c.init: OK")
-        } catch (e: Throwable) {
-            diagnostics.appendLine("  Aria2c.init: FAILED (${e.javaClass.simpleName}: ${e.message})")
-            Log.w(TAG, "Aria2c.init failed before isolation", e)
-        }
 
         val baseDir = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
         val packagesDir = File(baseDir, "packages")
         val pythonDir = File(packagesDir, "python")
         val ffmpegDir = File(packagesDir, "ffmpeg")
-        val aria2cDir = File(packagesDir, "aria2c")
         val nativeDir = appContext.applicationInfo.nativeLibraryDir?.let { File(it) }
 
         val pythonLibDir = File(pythonDir, "usr/lib")
         val ffmpegLibDir = File(ffmpegDir, "usr/lib")
-        val aria2cLibDir = File(aria2cDir, "usr/lib")
         val ldLibraryPath =
-            listOf(pythonLibDir, ffmpegLibDir, aria2cLibDir).joinToString(":") { it.absolutePath }
+            listOf(pythonLibDir, ffmpegLibDir).joinToString(":") { it.absolutePath }
 
         val sslCertFile = File(pythonDir, "usr/etc/tls/cert.pem")
         val pythonHome = File(pythonDir, "usr")
@@ -421,7 +496,6 @@ object MusicIsolationUtil {
         for ((label, dir) in listOf(
             "python/usr/lib" to pythonLibDir,
             "ffmpeg/usr/lib" to ffmpegLibDir,
-            "aria2c/usr/lib" to aria2cLibDir,
         )) {
             val count = if (dir.exists()) dir.listFiles()?.size ?: -1 else -1
             diagnostics.appendLine("  $label: ${dir.absolutePath} (exists=${dir.exists()}, entries=$count)")
@@ -435,7 +509,6 @@ object MusicIsolationUtil {
             nativeDir = nativeDir,
             pythonDir = pythonDir,
             ffmpegDir = ffmpegDir,
-            aria2cDir = aria2cDir,
             ldLibraryPath = ldLibraryPath,
             sslCertFile = sslCertFile,
             pythonHome = pythonHome,
@@ -535,12 +608,11 @@ object MusicIsolationUtil {
         return null
     }
 
-    private fun runProcess(
+    private fun runProcessCapture(
         command: List<String>,
         envInfo: FfmpegEnv,
         workDir: File? = null,
-        diagnostics: StringBuilder? = null,
-    ) {
+    ): Pair<Int, String> {
         val builder = ProcessBuilder(command).redirectErrorStream(true)
         if (workDir != null && workDir.exists()) {
             builder.directory(workDir)
@@ -564,6 +636,71 @@ object MusicIsolationUtil {
         val process = builder.start()
         val output = process.inputStream.bufferedReader().readText()
         val code = process.waitFor()
+        return code to output
+    }
+
+    private fun probeVideoStream(
+        ffmpeg: File,
+        input: File,
+        envInfo: FfmpegEnv,
+        workDir: File,
+        diagnostics: StringBuilder,
+    ): Pair<String?, String?> {
+        val ffprobe = envInfo.nativeDir?.let { File(it, "libffprobe.so") }
+        if (ffprobe != null && ffprobe.exists()) {
+            val (code, output) = runCatching {
+                runProcessCapture(
+                    listOf(
+                        ffprobe.absolutePath,
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        "v:0",
+                        "-show_entries",
+                        "stream=codec_name,pix_fmt",
+                        "-of",
+                        "csv=p=0",
+                        input.absolutePath,
+                    ),
+                    envInfo,
+                    workDir,
+                )
+            }.getOrElse { -1 to "" }
+            if (code == 0) {
+                val line = output.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
+                if (line != null) {
+                    val parts = line.split(',')
+                    val codec = parts.getOrNull(0)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    val pixFmt = parts.getOrNull(1)?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                    diagnostics.appendLine("Video stream probe (ffprobe): codec=$codec, pixFmt=$pixFmt")
+                    return codec to pixFmt
+                }
+            }
+        }
+        val (_, infoOutput) = runCatching {
+            runProcessCapture(
+                listOf(ffmpeg.absolutePath, "-hide_banner", "-i", input.absolutePath),
+                envInfo,
+                workDir,
+            )
+        }.getOrElse { -1 to "" }
+        val codec =
+            Regex("""Stream #\d+:\d+.*Video:\s*([a-zA-Z0-9_]+)""")
+                .find(infoOutput)?.groupValues?.getOrNull(1)?.lowercase()
+        val pixFmt =
+            Regex("""\b(yuv420p10le|yuv420p|yuvj420p|yuv422p|yuv444p)\b""")
+                .find(infoOutput)?.groupValues?.getOrNull(1)?.lowercase()
+        diagnostics.appendLine("Video stream probe (ffmpeg): codec=$codec, pixFmt=$pixFmt")
+        return codec to pixFmt
+    }
+
+    private fun runProcess(
+        command: List<String>,
+        envInfo: FfmpegEnv,
+        workDir: File? = null,
+        diagnostics: StringBuilder? = null,
+    ) {
+        val (code, output) = runProcessCapture(command, envInfo, workDir)
         if (code != 0) {
             val tail = output.takeLast(1200)
             diagnostics?.appendLine("Command failed (exit=$code): ${command.joinToString(" ")}")
@@ -591,115 +728,179 @@ object MusicIsolationUtil {
                 runCatching { addXnnpack(mapOf("intra_op_num_threads" to threads.toString())) }
                     .onFailure { Log.w(TAG, "XNNPACK unavailable, falling back to CPU EP", it) }
             }
-        env.createSession(model.absolutePath, sessionOptions).use { session ->
-            val fft = Fft7680()
-            val inputBuffer = FloatArray(4 * DIM_F * DIM_T)
-            val outputBuffer = FloatArray(4 * DIM_F * DIM_T)
-            var carry = FloatArray(2 * OVERLAP)
-            var pos = 0L
-            var first = true
-            while (pos < totalSamples) {
-                val isLast = pos + CHUNK >= totalSamples
-                val segment = reader.readStereo(pos, CHUNK) // [2][CHUNK], zero padded
-                fillModelInput(segment, inputBuffer, fft)
-                val shape = longArrayOf(1, 4, DIM_F.toLong(), DIM_T.toLong())
-                OnnxTensor.createTensor(env, FloatBuffer.wrap(inputBuffer), shape).use { tensor ->
-                    session.run(mapOf("input" to tensor)).use { result ->
-                        val outTensor = result[0] as OnnxTensor
-                        outTensor.floatBuffer.get(outputBuffer)
-                    }
-                }
-                val vocals = inverseStft(outputBuffer, fft) // [2][CHUNK]
-                // Cross-fade overlap with the previous chunk's tail.
-                for (ch in 0..1) {
-                    for (i in 0 until OVERLAP) {
-                        val fadeIn = if (first) 1f else i.toFloat() / OVERLAP
-                        val fadeOut = if (isLast) 1f else 1f - i.toFloat() / OVERLAP
-                        val idx = CHUNK - OVERLAP + i
-                        vocals[ch][idx] *= fadeOut
-                        if (!first) {
-                            vocals[ch][i] = vocals[ch][i] * fadeIn + carry[ch * OVERLAP + i]
+        val stftPool = Executors.newFixedThreadPool(2)
+        try {
+            env.createSession(model.absolutePath, sessionOptions).use { session ->
+                val fft0 = Fft7680()
+                val fft1 = Fft7680()
+                val re0 = FloatArray(N_FFT)
+                val im0 = FloatArray(N_FFT)
+                val re1 = FloatArray(N_FFT)
+                val im1 = FloatArray(N_FFT)
+                val inputBuffer = FloatArray(4 * DIM_F * DIM_T)
+                val outputBuffer = FloatArray(4 * DIM_F * DIM_T)
+                var carry = FloatArray(2 * OVERLAP)
+                var pos = 0L
+                var first = true
+                while (pos < totalSamples) {
+                    val isLast = pos + CHUNK >= totalSamples
+                    val segment = reader.readStereo(pos, CHUNK) // [2][CHUNK], zero padded
+                    fillModelInput(segment, inputBuffer, fft0, fft1, re0, im0, re1, im1, stftPool)
+                    val shape = longArrayOf(1, 4, DIM_F.toLong(), DIM_T.toLong())
+                    OnnxTensor.createTensor(env, FloatBuffer.wrap(inputBuffer), shape).use { tensor ->
+                        session.run(mapOf("input" to tensor)).use { result ->
+                            val outTensor = result[0] as OnnxTensor
+                            outTensor.floatBuffer.get(outputBuffer)
                         }
                     }
+                    val vocals =
+                        inverseStft(outputBuffer, fft0, fft1, re0, im0, re1, im1, stftPool) // [2][CHUNK]
+                    // Cross-fade overlap with the previous chunk's tail.
+                    for (ch in 0..1) {
+                        for (i in 0 until OVERLAP) {
+                            val fadeIn = if (first) 1f else i.toFloat() / OVERLAP
+                            val fadeOut = if (isLast) 1f else 1f - i.toFloat() / OVERLAP
+                            val idx = CHUNK - OVERLAP + i
+                            vocals[ch][idx] *= fadeOut
+                            if (!first) {
+                                vocals[ch][i] = vocals[ch][i] * fadeIn + carry[ch * OVERLAP + i]
+                            }
+                        }
+                    }
+                    val emit =
+                        if (isLast) (totalSamples - pos).coerceAtMost(CHUNK.toLong()).toInt()
+                        else min(STEP.toLong(), totalSamples - pos).toInt()
+                    writer.writeStereo(vocals, emit)
+                    if (isLast) break
+                    val newCarry = FloatArray(2 * OVERLAP)
+                    for (ch in 0..1) {
+                        System.arraycopy(vocals[ch], STEP, newCarry, ch * OVERLAP, OVERLAP)
+                    }
+                    carry = newCarry
+                    first = false
+                    pos += STEP
+                    onProgress(((pos * 100) / totalSamples.coerceAtLeast(1)).toInt().coerceIn(0, 100))
                 }
-                val emit =
-                    if (isLast) (totalSamples - pos).coerceAtMost(CHUNK.toLong()).toInt()
-                    else min(STEP.toLong(), totalSamples - pos).toInt()
-                writer.writeStereo(vocals, emit)
-                if (isLast) break
-                val newCarry = FloatArray(2 * OVERLAP)
-                for (ch in 0..1) {
-                    System.arraycopy(vocals[ch], STEP, newCarry, ch * OVERLAP, OVERLAP)
-                }
-                carry = newCarry
-                first = false
-                pos += STEP
-                onProgress(((pos * 100) / totalSamples.coerceAtLeast(1)).toInt().coerceIn(0, 100))
             }
+        } finally {
+            stftPool.shutdownNow()
+            writer.close()
+            reader.close()
         }
-        writer.close()
-        reader.close()
     }
 
     /** STFT of a stereo chunk into the model input layout [4][DIM_F][DIM_T]. */
-    private fun fillModelInput(segment: Array<FloatArray>, input: FloatArray, fft: Fft7680) {
-        val re = FloatArray(N_FFT)
-        val im = FloatArray(N_FFT)
-        for (ch in 0..1) {
-            for (t in 0 until DIM_T) {
-                val start = t * HOP - HALF_FFT
-                for (i in 0 until N_FFT) {
-                    val idx = reflectIndex(start + i, CHUNK)
-                    re[i] = segment[ch][idx] * window[i]
-                    im[i] = 0f
-                }
-                fft.compute(re, im, inverse = false)
-                val realBase = (ch * 2) * DIM_F * DIM_T
-                val imagBase = (ch * 2 + 1) * DIM_F * DIM_T
-                // Zero out bins 0..2 matching official UVR5 MDX-Net inference.
-                for (f in 0 until DIM_F) {
-                    input[realBase + f * DIM_T + t] = if (f < 3) 0f else re[f]
-                    input[imagBase + f * DIM_T + t] = if (f < 3) 0f else im[f]
-                }
+    private fun fillModelInput(
+        segment: Array<FloatArray>,
+        input: FloatArray,
+        fft0: Fft7680,
+        fft1: Fft7680,
+        re0: FloatArray,
+        im0: FloatArray,
+        re1: FloatArray,
+        im1: FloatArray,
+        pool: java.util.concurrent.ExecutorService,
+    ) {
+        var isMono = true
+        for (i in 0 until CHUNK) {
+            if (segment[0][i] != segment[1][i]) {
+                isMono = false
+                break
+            }
+        }
+        if (isMono) {
+            fillChannelStft(0, segment[0], input, fft0, re0, im0)
+            System.arraycopy(input, 0, input, 2 * DIM_F * DIM_T, 2 * DIM_F * DIM_T)
+        } else {
+            val ch1Future = pool.submit {
+                fillChannelStft(1, segment[1], input, fft1, re1, im1)
+            }
+            fillChannelStft(0, segment[0], input, fft0, re0, im0)
+            ch1Future.get()
+        }
+    }
+
+    private fun fillChannelStft(
+        ch: Int,
+        samples: FloatArray,
+        input: FloatArray,
+        fft: Fft7680,
+        re: FloatArray,
+        im: FloatArray,
+    ) {
+        val realBase = (ch * 2) * DIM_F * DIM_T
+        val imagBase = (ch * 2 + 1) * DIM_F * DIM_T
+        for (t in 0 until DIM_T) {
+            val start = t * HOP - HALF_FFT
+            for (i in 0 until N_FFT) {
+                val idx = reflectIndex(start + i, CHUNK)
+                re[i] = samples[idx] * window[i]
+                im[i] = 0f
+            }
+            fft.compute(re, im, inverse = false)
+            // Zero out bins 0..2 matching official UVR5 MDX-Net inference.
+            for (f in 0 until DIM_F) {
+                input[realBase + f * DIM_T + t] = if (f < 3) 0f else re[f]
+                input[imagBase + f * DIM_T + t] = if (f < 3) 0f else im[f]
             }
         }
     }
 
     /** Inverse STFT of the model output [4][DIM_F][DIM_T] back to a stereo chunk. */
-    private fun inverseStft(output: FloatArray, fft: Fft7680): Array<FloatArray> {
+    private fun inverseStft(
+        output: FloatArray,
+        fft0: Fft7680,
+        fft1: Fft7680,
+        re0: FloatArray,
+        im0: FloatArray,
+        re1: FloatArray,
+        im1: FloatArray,
+        pool: java.util.concurrent.ExecutorService,
+    ): Array<FloatArray> {
         val result = Array(2) { FloatArray(CHUNK) }
-        val re = FloatArray(N_FFT)
-        val im = FloatArray(N_FFT)
-        for (ch in 0..1) {
-            val realBase = (ch * 2) * DIM_F * DIM_T
-            val imagBase = (ch * 2 + 1) * DIM_F * DIM_T
-            for (t in 0 until DIM_T) {
-                java.util.Arrays.fill(re, 0f)
-                java.util.Arrays.fill(im, 0f)
-                for (f in 0 until DIM_F) {
-                    re[f] = output[realBase + f * DIM_T + t] * COMPENSATE
-                    im[f] = output[imagBase + f * DIM_T + t] * COMPENSATE
-                }
-                // Bins DIM_F..HALF_FFT stay zero (freq_pad); mirror 1..DIM_F-1 for a real signal.
-                for (f in 1 until DIM_F) {
-                    re[N_FFT - f] = re[f]
-                    im[N_FFT - f] = -im[f]
-                }
-                fft.compute(re, im, inverse = true)
-                val start = t * HOP - HALF_FFT
-                for (i in 0 until N_FFT) {
-                    val idx = start + i
-                    if (idx in 0 until CHUNK) {
-                        result[ch][idx] += re[i] * window[i]
-                    }
-                }
+        val ch1Future = pool.submit {
+            inverseChannelStft(1, output, result[1], fft1, re1, im1)
+        }
+        inverseChannelStft(0, output, result[0], fft0, re0, im0)
+        ch1Future.get()
+        return result
+    }
+
+    private fun inverseChannelStft(
+        ch: Int,
+        output: FloatArray,
+        dest: FloatArray,
+        fft: Fft7680,
+        re: FloatArray,
+        im: FloatArray,
+    ) {
+        val realBase = (ch * 2) * DIM_F * DIM_T
+        val imagBase = (ch * 2 + 1) * DIM_F * DIM_T
+        for (t in 0 until DIM_T) {
+            java.util.Arrays.fill(re, 0f)
+            java.util.Arrays.fill(im, 0f)
+            for (f in 0 until DIM_F) {
+                re[f] = output[realBase + f * DIM_T + t] * COMPENSATE
+                im[f] = output[imagBase + f * DIM_T + t] * COMPENSATE
             }
-            for (i in 0 until CHUNK) {
-                val e = olaEnvelope[i]
-                if (e > 1e-10f) result[ch][i] /= e
+            // Bins DIM_F..HALF_FFT stay zero (freq_pad); mirror 1..DIM_F-1 for a real signal.
+            for (f in 1 until DIM_F) {
+                re[N_FFT - f] = re[f]
+                im[N_FFT - f] = -im[f]
+            }
+            fft.compute(re, im, inverse = true)
+            val start = t * HOP - HALF_FFT
+            for (i in 0 until N_FFT) {
+                val idx = start + i
+                if (idx in 0 until CHUNK) {
+                    dest[idx] += re[i] * window[i]
+                }
             }
         }
-        return result
+        for (i in 0 until CHUNK) {
+            val e = olaEnvelope[i]
+            if (e > 1e-10f) dest[i] /= e
+        }
     }
 
     private fun reflectIndex(index: Int, length: Int): Int {

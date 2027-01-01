@@ -2,6 +2,7 @@ package com.junkfood.seal
 
 import android.content.Intent
 import android.graphics.drawable.ColorDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.Log
@@ -37,6 +38,7 @@ private const val TAG = "ShareActivity"
 
 class QuickDownloadActivity : ComponentActivity() {
     private var url: String = ""
+    private var sharedMediaUri: Uri? = null
     private fun handleShareIntent(intent: Intent) {
         Log.d(TAG, "handleShareIntent: $intent")
         when (intent.action) {
@@ -47,6 +49,19 @@ class QuickDownloadActivity : ComponentActivity() {
             }
 
             Intent.ACTION_SEND -> {
+                if (intent.type?.startsWith("video/") == true || intent.type?.startsWith("audio/") == true) {
+                    val uri =
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                        }
+                    if (uri != null) {
+                        sharedMediaUri = uri
+                        return
+                    }
+                }
                 intent.getStringExtra(Intent.EXTRA_TEXT)
                     ?.let { sharedContent ->
                         intent.removeExtra(Intent.EXTRA_TEXT)
@@ -96,15 +111,23 @@ class QuickDownloadActivity : ComponentActivity() {
                 setLanguage(PreferenceUtil.getLocaleFromPreference())
             }
         }
+        if (sharedMediaUri != null) {
+            Downloader.isolateLocalMedia(sharedMediaUri!!)
+            finish()
+            return
+        }
+
         val isDialogEnabled = CONFIGURE.getBoolean()
 
         if (url.isEmpty()) {
             finish()
+            return
         }
 
         if (!isDialogEnabled) {
             onDownloadStarted(CUSTOM_COMMAND.getBoolean())
             this.finish()
+            return
         }
 
         setContent {
