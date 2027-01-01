@@ -15,9 +15,14 @@ import kotlin.math.min
 import kotlin.math.sin
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
+import com.junkfood.seal.util.PreferenceUtil.getString
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 
 /**
  * On-device music isolation (speech/vocals only) using the UVR MDX-Net model
@@ -84,6 +89,7 @@ object MusicIsolationUtil {
         outputDir: File? = null,
         displayBaseName: String? = null,
         deleteOriginalOnSuccess: Boolean = true,
+        useServer: Boolean = false,
         onProgress: (Int, String) -> Unit,
     ): String? {
         lastError = null
@@ -96,35 +102,39 @@ object MusicIsolationUtil {
         val workDir = File(context.cacheDir, "music_isolation").apply { mkdirs() }
         val wavIn = File(workDir, "input.wav")
         val wavOut = File(workDir, "vocals.wav")
+        val uploadAudio = File(workDir, "upload.m4a")
+        val serverVocals = File(workDir, "vocals_server.m4a")
         val diagnostics = StringBuilder()
         return try {
             val envInfo = prepareYoutubeDlFfmpegEnv(context, diagnostics)
             val ffmpeg = findFfmpeg(context, envInfo, diagnostics)
                 ?: error(buildFfmpegNotFoundMessage(diagnostics))
-            val model = ensureModel(context, onProgress)
-            onProgress(12, "Extracting audio")
-            runProcess(
-                listOf(
-                    ffmpeg.absolutePath,
-                    "-y",
-                    "-i",
-                    input.absolutePath,
-                    "-vn",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    SAMPLE_RATE.toString(),
-                    "-c:a",
-                    "pcm_s16le",
-                    wavIn.absolutePath,
-                ),
-                envInfo,
-                workDir,
-                diagnostics,
-            )
-            separate(model, wavIn, wavOut) { p ->
-                onProgress(15 + (p * 0.72f).toInt(), "Isolating music")
-            }
+            val vocalsFile: File =
+                if (useServer) {
+                    val serverResult =
+                        runCatching {
+                            separateViaServer(
+                                ffmpeg = ffmpeg,
+                                input = input,
+                                uploadAudio = uploadAudio,
+                                serverVocals = serverVocals,
+                                envInfo = envInfo,
+                                workDir = workDir,
+                                diagnostics = diagnostics,
+                                onProgress = onProgress,
+                            )
+                        }
+                    serverResult.getOrElse { err ->
+                        diagnostics.appendLine(
+                            "Server isolation failed (${err.javaClass.simpleName}: ${err.message}), falling back to on-device"
+                        )
+                        Log.w(TAG, "Server isolation failed, falling back to on-device", err)
+                        onProgress(12, "Server unavailable, isolating locally")
+                        runLocalSeparation(context, ffmpeg, input, wavIn, wavOut, envInfo, workDir, diagnostics, onProgress)
+                    }
+                } else {
+                    runLocalSeparation(context, ffmpeg, input, wavIn, wavOut, envInfo, workDir, diagnostics, onProgress)
+                }
             onProgress(89, "Saving voice-only file")
             val output = outputFileFor(input, outputDir, displayBaseName)
             // Mux into cache first: writing directly next to the download can
@@ -168,7 +178,7 @@ object MusicIsolationUtil {
                         add("-i")
                         add(input.absolutePath)
                         add("-i")
-                        add(wavOut.absolutePath)
+                        add(vocalsFile.absolutePath)
                         add("-map")
                         add("0:v:0")
                         add("-map")
@@ -187,7 +197,7 @@ object MusicIsolationUtil {
                         add("-i")
                         add(input.absolutePath)
                         add("-i")
-                        add(wavOut.absolutePath)
+                        add(vocalsFile.absolutePath)
                         add("-map")
                         add("0:v:0")
                         add("-map")
@@ -214,7 +224,7 @@ object MusicIsolationUtil {
                         add(ffmpeg.absolutePath)
                         add("-y")
                         add("-i")
-                        add(wavOut.absolutePath)
+                        add(vocalsFile.absolutePath)
                         addAll(audioArgs)
                         add("-movflags")
                         add("+faststart")
@@ -278,7 +288,128 @@ object MusicIsolationUtil {
         } finally {
             wavIn.delete()
             wavOut.delete()
+            uploadAudio.delete()
+            serverVocals.delete()
         }
+    }
+
+    private fun runLocalSeparation(
+        context: Context,
+        ffmpeg: File,
+        input: File,
+        wavIn: File,
+        wavOut: File,
+        envInfo: FfmpegEnv,
+        workDir: File,
+        diagnostics: StringBuilder,
+        onProgress: (Int, String) -> Unit,
+    ): File {
+        val model = ensureModel(context, onProgress)
+        onProgress(12, "Extracting audio")
+        runProcess(
+            listOf(
+                ffmpeg.absolutePath,
+                "-y",
+                "-i",
+                input.absolutePath,
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                SAMPLE_RATE.toString(),
+                "-c:a",
+                "pcm_s16le",
+                wavIn.absolutePath,
+            ),
+            envInfo,
+            workDir,
+            diagnostics,
+        )
+        separate(model, wavIn, wavOut) { p ->
+            onProgress(15 + (p * 0.72f).toInt(), "Isolating music")
+        }
+        return wavOut
+    }
+
+    private fun separateViaServer(
+        ffmpeg: File,
+        input: File,
+        uploadAudio: File,
+        serverVocals: File,
+        envInfo: FfmpegEnv,
+        workDir: File,
+        diagnostics: StringBuilder,
+        onProgress: (Int, String) -> Unit,
+    ): File {
+        val url = MUSIC_ISOLATION_SERVER_URL.getString().trim()
+        if (url.isBlank()) error("Isolation server URL is not configured")
+        val apiKey = MUSIC_ISOLATION_SERVER_KEY.getString().trim()
+        onProgress(12, "Extracting audio")
+        runProcess(
+            listOf(
+                ffmpeg.absolutePath,
+                "-y",
+                "-i",
+                input.absolutePath,
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                SAMPLE_RATE.toString(),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                uploadAudio.absolutePath,
+            ),
+            envInfo,
+            workDir,
+            diagnostics,
+        )
+        onProgress(25, "Uploading audio to server")
+        val client =
+            OkHttpClient.Builder()
+                .connectTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(60, TimeUnit.SECONDS)
+                .readTimeout(240, TimeUnit.SECONDS)
+                .build()
+        val body =
+            MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart(
+                    "audio",
+                    uploadAudio.name,
+                    uploadAudio.asRequestBody("audio/mp4".toMediaType()),
+                )
+                .build()
+        val request =
+            Request.Builder()
+                .url(url)
+                .post(body)
+                .apply {
+                    if (apiKey.isNotEmpty()) header("X-Jeal-Key", apiKey)
+                }
+                .build()
+        onProgress(45, "Isolating on GPU server")
+        diagnostics.appendLine("Server isolation POST -> $url (upload=${uploadAudio.length()} bytes)")
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                val errSnippet = runCatching { response.body?.string()?.take(300) }.getOrNull().orEmpty()
+                error("Server returned HTTP ${response.code}: $errSnippet")
+            }
+            val respBody = response.body ?: error("Server returned empty response")
+            respBody.byteStream().use { inStream ->
+                serverVocals.outputStream().use { outStream ->
+                    inStream.copyTo(outStream)
+                }
+            }
+        }
+        if (!serverVocals.exists() || serverVocals.length() == 0L) {
+            error("Server returned empty audio file")
+        }
+        diagnostics.appendLine("Server isolation OK (received=${serverVocals.length()} bytes)")
+        onProgress(85, "Downloading clean voice")
+        return serverVocals
     }
 
     private fun outputFileFor(

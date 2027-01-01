@@ -78,6 +78,7 @@ import com.junkfood.seal.ui.page.settings.format.AudioQuickSettingsDialog
 import com.junkfood.seal.ui.page.settings.format.FormatSortingDialog
 import com.junkfood.seal.ui.page.settings.format.VideoFormatDialog
 import com.junkfood.seal.ui.page.settings.format.VideoQualityDialog
+import com.junkfood.seal.ui.page.settings.general.IsolationServerDialog
 import com.junkfood.seal.ui.page.settings.network.CookiesQuickSettingsDialog
 import com.junkfood.seal.util.AUDIO_CONVERSION_FORMAT
 import com.junkfood.seal.util.AUDIO_CONVERT
@@ -93,6 +94,8 @@ import com.junkfood.seal.util.EXTRACT_AUDIO
 import com.junkfood.seal.util.FORMAT_SELECTION
 import com.junkfood.seal.util.FORMAT_SORTING
 import com.junkfood.seal.util.MUSIC_ISOLATION
+import com.junkfood.seal.util.MUSIC_ISOLATION_SERVER
+import com.junkfood.seal.util.MUSIC_ISOLATION_SERVER_URL
 import com.junkfood.seal.util.FileUtil
 import com.junkfood.seal.util.FileUtil.getCookiesFile
 import com.junkfood.seal.util.PLAYLIST
@@ -138,6 +141,8 @@ fun DownloadSettingDialog(
     var playlist by remember { mutableStateOf(PreferenceUtil.getValue(PLAYLIST)) }
     var subtitle by remember { mutableStateOf(PreferenceUtil.getValue(SUBTITLE)) }
     var musicIsolation by remember { mutableStateOf(PreferenceUtil.getValue(MUSIC_ISOLATION)) }
+    var musicIsolationServer by remember { mutableStateOf(PreferenceUtil.getValue(MUSIC_ISOLATION_SERVER)) }
+    var showIsolationServerDialog by remember { mutableStateOf(false) }
     var formatSelection by FORMAT_SELECTION.booleanState
     var videoFormatPreference by VIDEO_FORMAT.intState
     var videoQuality by VIDEO_QUALITY.intState
@@ -213,6 +218,7 @@ fun DownloadSettingDialog(
         PreferenceUtil.updateValue(PLAYLIST, playlist)
         PreferenceUtil.updateValue(SUBTITLE, subtitle)
         PreferenceUtil.updateValue(MUSIC_ISOLATION, musicIsolation)
+        PreferenceUtil.updateValue(MUSIC_ISOLATION_SERVER, musicIsolationServer)
     }
 
     val downloadButtonCallback = {
@@ -456,8 +462,20 @@ fun DownloadSettingDialog(
                 VideoFilterChip(
                     selected = musicIsolation, enabled = type != DownloadType.Command, onClick = {
                         musicIsolation = !musicIsolation
+                        if (musicIsolation) musicIsolationServer = false
                         updatePreferences()
                     }, label = stringResource(R.string.music_isolation)
+                )
+                VideoFilterChip(
+                    selected = musicIsolationServer, enabled = type != DownloadType.Command, onClick = {
+                        if (!musicIsolationServer && MUSIC_ISOLATION_SERVER_URL.getString().isBlank()) {
+                            showIsolationServerDialog = true
+                        } else {
+                            musicIsolationServer = !musicIsolationServer
+                            if (musicIsolationServer) musicIsolation = false
+                            updatePreferences()
+                        }
+                    }, label = stringResource(R.string.music_isolation_server)
                 )
             }
 
@@ -594,6 +612,18 @@ fun DownloadSettingDialog(
 
     if (showAudioSettingsDialog) {
         AudioQuickSettingsDialog(onDismissRequest = { showAudioSettingsDialog = false })
+    }
+    if (showIsolationServerDialog) {
+        IsolationServerDialog(
+            onDismissRequest = { showIsolationServerDialog = false },
+            onSaved = {
+                if (MUSIC_ISOLATION_SERVER_URL.getString().isNotBlank()) {
+                    musicIsolationServer = true
+                    musicIsolation = false
+                    updatePreferences()
+                }
+            },
+        )
     }
     if (showVideoFormatDialog) {
         VideoFormatDialog(videoFormatPreference = videoFormatPreference,

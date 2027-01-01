@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.History
@@ -94,6 +95,8 @@ import com.junkfood.seal.util.DEBUG
 import com.junkfood.seal.util.DISABLE_PREVIEW
 import com.junkfood.seal.util.DOWNLOAD_ARCHIVE
 import com.junkfood.seal.util.FileUtil.getArchiveFile
+import com.junkfood.seal.util.MUSIC_ISOLATION_SERVER_KEY
+import com.junkfood.seal.util.MUSIC_ISOLATION_SERVER_URL
 import com.junkfood.seal.util.NOTIFICATION
 import com.junkfood.seal.util.NotificationUtil
 import com.junkfood.seal.util.PLAYLIST
@@ -135,6 +138,8 @@ fun GeneralDownloadPreferences(
     val hapticFeedback = LocalHapticFeedback.current
 
     var showSponsorBlockDialog by remember { mutableStateOf(false) }
+    var showIsolationServerDialog by remember { mutableStateOf(false) }
+    var isolationServerUrl by remember { mutableStateOf(MUSIC_ISOLATION_SERVER_URL.getString()) }
     var showYtdlpDialog by remember { mutableStateOf(false) }
     var isUpdating by remember { mutableStateOf(false) }
 
@@ -423,8 +428,28 @@ fun GeneralDownloadPreferences(
                 if (downloadSubtitle) item {
                     PreferenceInfo(text = stringResource(id = R.string.subtitle_sponsorblock))
                 }
+
+                item {
+                    PreferenceItem(
+                        title = stringResource(R.string.music_isolation_server_settings),
+                        description = isolationServerUrl.ifBlank {
+                            stringResource(R.string.music_isolation_server_desc)
+                        },
+                        icon = Icons.Outlined.Cloud,
+                    ) {
+                        showIsolationServerDialog = true
+                    }
+                }
             }
         })
+    if (showIsolationServerDialog) {
+        IsolationServerDialog(
+            onDismissRequest = { showIsolationServerDialog = false },
+            onSaved = {
+                isolationServerUrl = MUSIC_ISOLATION_SERVER_URL.getString()
+            },
+        )
+    }
     if (showSponsorBlockDialog) {
         SponsorBlockDialog {
             showSponsorBlockDialog = false
@@ -701,6 +726,69 @@ fun DownloadArchiveDialog(
     )
 }
 
+
+@Composable
+fun IsolationServerDialog(
+    onDismissRequest: () -> Unit,
+    onSaved: () -> Unit = {},
+) {
+    var serverUrl by remember { mutableStateOf(MUSIC_ISOLATION_SERVER_URL.getString()) }
+    var apiKey by remember { mutableStateOf(MUSIC_ISOLATION_SERVER_KEY.getString()) }
+
+    SealDialog(
+        onDismissRequest = onDismissRequest,
+        confirmButton = {
+            ConfirmButton(text = stringResource(id = R.string.save)) {
+                PreferenceUtil.encodeString(MUSIC_ISOLATION_SERVER_URL, serverUrl.trim())
+                PreferenceUtil.encodeString(MUSIC_ISOLATION_SERVER_KEY, apiKey.trim())
+                onSaved()
+                onDismissRequest()
+            }
+        },
+        dismissButton = {
+            DismissButton {
+                onDismissRequest()
+            }
+        },
+        icon = {
+            Icon(
+                imageVector = Icons.Outlined.Cloud,
+                contentDescription = null,
+            )
+        },
+        title = { Text(text = stringResource(id = R.string.music_isolation_server_settings)) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp),
+            ) {
+                Text(
+                    text = stringResource(id = R.string.music_isolation_server_desc),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(bottom = 12.dp),
+                )
+                OutlinedTextField(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp),
+                    label = { Text(text = stringResource(id = R.string.music_isolation_server_url)) },
+                    placeholder = { Text(text = "https://...modal.run") },
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(text = stringResource(id = R.string.music_isolation_server_key)) },
+                    value = apiKey,
+                    onValueChange = { apiKey = it },
+                    singleLine = true,
+                )
+            }
+        },
+    )
+}
 
 @Composable
 @Preview

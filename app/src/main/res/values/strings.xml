@@ -217,6 +217,11 @@
     <string name="music_isolation_desc">After downloading, create a speech-only copy with music and background noise removed, processed on this device. First use downloads a ~30 MB model once. The original file is kept.</string>
     <string name="music_isolation_failed">Music isolation failed, original download kept</string>
     <string name="isolate_local_file">Isolate music from local file</string>
+    <string name="music_isolation_server">Music isolation (Server)</string>
+    <string name="music_isolation_server_settings">Music isolation server</string>
+    <string name="music_isolation_server_desc">Use an external GPU server (e.g. Modal) for faster, higher-quality isolation</string>
+    <string name="music_isolation_server_url">Server URL</string>
+    <string name="music_isolation_server_key">API Key (optional)</string>
     <string name="sponsorblock_categories_desc">Specify the SponsorBlock categories to remove or mark in the video file</string>
     <string name="sponsorblock_categories">SponsorBlock categories</string>
     <string name="check_for_updates">Check for updates</string>

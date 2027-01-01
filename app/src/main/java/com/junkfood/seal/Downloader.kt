@@ -25,6 +25,7 @@ import com.junkfood.seal.util.Entries
 import com.junkfood.seal.util.FileUtil
 import com.junkfood.seal.util.Format
 import com.junkfood.seal.util.MUSIC_ISOLATION
+import com.junkfood.seal.util.MUSIC_ISOLATION_SERVER
 import com.junkfood.seal.util.MusicIsolationUtil
 import com.junkfood.seal.util.NotificationUtil
 import com.junkfood.seal.util.PlaylistResult
@@ -374,9 +375,14 @@ object Downloader {
                         )
                     }.onSuccess { pathList ->
                         var completedPath = pathList.firstOrNull()
-                        if (MUSIC_ISOLATION.getBoolean() && completedPath != null) {
+                        val useServerIsolation = MUSIC_ISOLATION_SERVER.getBoolean()
+                        if ((MUSIC_ISOLATION.getBoolean() || useServerIsolation) && completedPath != null) {
                             val isolatedPath =
-                                MusicIsolationUtil.isolateMusic(context, completedPath) { percent, stage ->
+                                MusicIsolationUtil.isolateMusic(
+                                    context = context,
+                                    inputPath = completedPath,
+                                    useServer = useServerIsolation,
+                                ) { percent, stage ->
                                     NotificationUtil.notifyProgress(
                                         notificationId = notificationId,
                                         progress = percent,
@@ -568,8 +574,13 @@ object Downloader {
             )
         }.onSuccess { pathList ->
             var completedPath = pathList.firstOrNull()
-            if (MUSIC_ISOLATION.getBoolean() && completedPath != null) {
-                val isolatedPath = MusicIsolationUtil.isolateMusic(context, completedPath) { percent, stage ->
+            val useServerIsolation = MUSIC_ISOLATION_SERVER.getBoolean()
+            if ((MUSIC_ISOLATION.getBoolean() || useServerIsolation) && completedPath != null) {
+                val isolatedPath = MusicIsolationUtil.isolateMusic(
+                    context = context,
+                    inputPath = completedPath,
+                    useServer = useServerIsolation,
+                ) { percent, stage ->
                     mutableTaskState.update {
                         it.copy(progress = percent.toFloat(), progressText = stage)
                     }
@@ -805,6 +816,7 @@ object Downloader {
                         outputDir = FileUtil.getExternalDownloadDirectory(),
                         displayBaseName = baseName,
                         deleteOriginalOnSuccess = false,
+                        useServer = MUSIC_ISOLATION_SERVER.getBoolean(),
                     ) { percent, stage ->
                         if (trackInApp) {
                             mutableTaskState.update {
